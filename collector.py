@@ -5,13 +5,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 import aiohttp
 
 
 _API = "https://api.bilibili.com"
 _LIVE_API = "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids"
+_NAV_API = f"{_API}/x/web-interface/nav"
+_AVATAR_HOSTS = {"static.hdslb.com", *(
+    f"i{i}.{domain}" for domain in ("hdslb.com", "biliimg.com") for i in range(3)
+)}
 _WEB_HEADERS = {
     "Accept": "application/json",
     "User-Agent": (
@@ -65,6 +69,28 @@ def _image_url(value) -> str:
 
 def _image_list(values: list) -> list[str]:
     return list(dict.fromkeys(url for value in values if (url := _image_url(value))))
+
+
+def _avatar_url(value) -> str:
+    candidate = _image_url(value)
+    if not candidate or any(character.isspace() or not character.isprintable() for character in candidate):
+        return ""
+    try:
+        address = urlsplit(candidate)
+        if (address.hostname not in _AVATAR_HOSTS or address.username is not None
+                or address.port not in (None, 443) or not address.path):
+            return ""
+    except ValueError:
+        return ""
+    return urlunsplit(("https", address.hostname, address.path, "", ""))
+
+
+def _account_details(data: dict, name_key: str = "name") -> dict[str, str]:
+    return {
+        "uid": _numeric_id(data.get("mid")),
+        "name": _string(data.get(name_key)),
+        "avatar": _avatar_url(data.get("face")),
+    }
 
 
 def _sign_wbi(params: dict[str, str], key: str, timestamp: int) -> dict[str, str]:
@@ -131,6 +157,7 @@ def _parse_dynamic(item: dict, dynamic_id: str, uid: str) -> dict:
     return {
         "id": dynamic_id,
         "name": _string(author.get("name")) or uid,
+        "avatar": _avatar_url(author.get("face")),
         "title": title,
         "text": text,
         "action": _string(author.get("pub_action")) or (
@@ -212,13 +239,69 @@ class BiliClient:
 
             if time.monotonic() >= self._key_expires:
                 data = await self._request(
-                    "GET", f"{_API}/x/web-interface/nav", "获取 B 站 WBI 签名密钥",
+                    "GET", _NAV_API, "获取 B 站 WBI 签名密钥",
                     referer="https://www.bilibili.com/", cookie=cookie,
                     accepted_codes=(0, -101),
                 )
                 self._key = _wbi_key(data)
                 self._key_expires = time.monotonic() + _WBI_KEY_TTL
             return cookie, self._key
+
+    async def check_login(self) -> dict[str, str]:
+        """Return public account details after verifying the configured login cookie."""
+        parts = (part.partition("=") for part in self._cookie.split(";"))
+        if not any(name.strip() == "SESSDATA" and value.strip() for name, _, value in parts):
+            raise FeedError("Cookie 缺少 SESSDATA，请粘贴登录 B 站后的 Cookie。")
+        try:
+            data = await self._request(
+                "GET", _NAV_API, "验证 B 站登录",
+                referer="https://www.bilibili.com/", cookie=self._cookie,
+            )
+        except FeedError as error:
+            if error.code == -101:
+                raise FeedError("B 站 Cookie 无效或已过期，请重新获取。", code=error.code) from None
+            raise
+        if data.get("isLogin") is not True:
+            raise FeedError("B 站 Cookie 无效或已过期，请重新获取。")
+        profile = _account_details(data, "uname")
+        if not profile["uid"]:
+            raise FeedError("B 站登录响应缺少有效的账号 UID。")
+        return profile
+
+    async def profile(self, uid: str) -> dict[str, str]:
+        """Read public profile information without losing precision in long user IDs."""
+        uid = _numeric_id(uid)
+        if not uid:
+            raise FeedError("查询 UP 主资料需要有效的数字 UID。")
+        referer = f"https://space.bilibili.com/{uid}/"
+        try:
+            data = await self._request(
+                "GET", f"{_API}/x/web-interface/card", "查询 B 站公开用户名片",
+                referer=referer, params={"mid": uid},
+            )
+        except FeedError as error:
+            if error.rate_limited or (error.code not in (-101, -403) and error.status not in (404, 410)):
+                raise
+        else:
+            card = _account_details(_object(data.get("card")))
+            if card["uid"] == uid and (card["name"] or card["avatar"]):
+                return card
+
+        cookie, key = await self._dynamic_auth()
+        params = _sign_wbi({"mid": uid}, key, int(time.time()))
+        try:
+            data = await self._request(
+                "GET", f"{_API}/x/space/wbi/acc/info", "查询 B 站空间资料",
+                referer=referer, cookie=cookie, params=params,
+            )
+        except FeedError as error:
+            if error.code == -403 and self._key == key:
+                self._key_expires = 0
+            raise
+        profile = _account_details(data)
+        if profile["uid"] != uid or not (profile["name"] or profile["avatar"]):
+            raise FeedError("B 站空间资料缺失或与所选 UID 不符。")
+        return profile
 
     async def live_states(self, uids: list[str]) -> dict[str, dict]:
         requested = list(dict.fromkeys(_numeric_id(uid) for uid in uids))
@@ -244,6 +327,7 @@ class BiliClient:
                 states[uid] = {
                     "active": status == 1,
                     "name": _string(room.get("uname")) or uid,
+                    "avatar": _avatar_url(room.get("face")),
                     "title": _string(room.get("title")),
                     "url": f"https://live.bilibili.com/{room_id}" if room_id else "",
                     "images": [cover] if cover else [],

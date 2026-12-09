@@ -22,6 +22,9 @@ class Store:
                 uid TEXT NOT NULL, stream TEXT NOT NULL, value TEXT NOT NULL,
                 PRIMARY KEY (uid, stream)
             );
+            CREATE TABLE IF NOT EXISTS creator (
+                uid TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS template (
                 kind TEXT PRIMARY KEY, settings TEXT NOT NULL
             );
@@ -42,9 +45,46 @@ class Store:
         self.db.close()
 
     def subscriptions(self) -> list[dict]:
-        rows = self.db.execute("SELECT * FROM subscription ORDER BY length(uid), uid, target")
+        rows = self.db.execute("""
+            SELECT subscription.*, creator.name, creator.avatar FROM subscription
+            LEFT JOIN creator USING (uid) ORDER BY length(subscription.uid), subscription.uid, target
+        """)
         return [dict(uid=row["uid"], target=row["target"], live=bool(row["live"]),
-                     end=bool(row["end"]), dynamic=bool(row["dynamic"])) for row in rows]
+                     end=bool(row["end"]), dynamic=bool(row["dynamic"]),
+                     name=row["name"] or "", avatar=row["avatar"] or "") for row in rows]
+
+    def has_subscription(self, uid: str, target: str) -> bool:
+        return self.db.execute("SELECT 1 FROM subscription WHERE uid=? AND target=?", (uid, target)).fetchone() is not None
+
+    def profile_complete(self, uid: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM creator WHERE uid=? AND name <> '' AND avatar <> ''", (uid,)
+        ).fetchone() is not None
+
+    def incomplete_profiles(self) -> list[str]:
+        return [row[0] for row in self.db.execute("""
+            SELECT DISTINCT subscription.uid FROM subscription LEFT JOIN creator USING (uid)
+            WHERE COALESCE(creator.name, '') = '' OR COALESCE(creator.avatar, '') = ''
+        """)]
+
+    def remember_profile(self, uid: str, data: dict):
+        name = str(data.get("name") or "").strip()
+        if name == uid:
+            name = ""
+        avatar = str(data.get("avatar") or "").strip()
+        if not name and not avatar:
+            return
+        if not self.db.execute("SELECT 1 FROM subscription WHERE uid=? LIMIT 1", (uid,)).fetchone():
+            return
+        with self.db:
+            self.db.execute("""
+                INSERT INTO creator VALUES (?, ?, ?)
+                ON CONFLICT(uid) DO UPDATE SET
+                    name=COALESCE(NULLIF(excluded.name, ''), creator.name),
+                    avatar=COALESCE(NULLIF(excluded.avatar, ''), creator.avatar)
+                WHERE (excluded.name <> '' AND excluded.name <> creator.name)
+                    OR (excluded.avatar <> '' AND excluded.avatar <> creator.avatar)
+            """, (uid, name, avatar))
 
     def _watchers(self, uid: str) -> tuple[bool, bool]:
         row = self.db.execute(
@@ -57,6 +97,9 @@ class Store:
             before = self._watchers(uid)
             if settings is None:
                 self.db.execute("DELETE FROM subscription WHERE uid=? AND target=?", (uid, target))
+                self.db.execute("""
+                    DELETE FROM creator WHERE uid=? AND NOT EXISTS (SELECT 1 FROM subscription WHERE uid=?)
+                """, (uid, uid))
             else:
                 self.db.execute("""
                     INSERT INTO subscription VALUES (?, ?, ?, ?, ?)

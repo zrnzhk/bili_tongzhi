@@ -9,6 +9,7 @@ except ImportError:
         return jsonify(data), status_code
 
 from .delivery import DEFAULTS, VARIABLES, render, sample, send, validate_template
+from .identity import normalize_uid
 
 
 def _numeric_id(value, maximum: int) -> bool:
@@ -35,6 +36,7 @@ class Panel:
         routes = [
             ("dashboard", "GET", self.dashboard, "通知面板数据"),
             ("subscriptions", "POST", self.subscriptions, "保存或移除订阅"),
+            ("account", "POST", self.account, "管理 B 站登录凭据"),
             ("groups/refresh", "POST", self.refresh_groups, "刷新 QQ 群列表"),
             ("templates", "POST", self.save_template, "保存通知模板"),
             ("preview", "POST", self.preview, "预览图文通知"),
@@ -71,6 +73,7 @@ class Panel:
         return {
             "subscriptions": subscriptions,
             "groups": self.plugin.groups(subscriptions),
+            "account": self.plugin.account_status(),
             "templates": self.store.templates(DEFAULTS),
             "defaults": DEFAULTS,
             "variables": VARIABLES,
@@ -79,9 +82,7 @@ class Panel:
         }
 
     async def subscriptions(self, payload: dict):
-        uid = payload.get("uid")
-        if not _numeric_id(uid, 20):
-            raise ValueError("UP 主 UID 须为有效数字。")
+        uid = normalize_uid(payload.get("uid"))
         target = _group_key(payload.get("target"))
         action = payload.get("action")
         if action == "remove":
@@ -93,12 +94,22 @@ class Panel:
             flags = tuple(payload.get(key) for key in ("live", "end", "dynamic"))
             if any(type(value) is not bool for value in flags):
                 raise ValueError("请选择开播、下播和动态开关。")
+            if payload.get("new") is True and self.store.has_subscription(uid, target):
+                raise ValueError("这个 UP 主已订阅到该群，请在原订阅中编辑。")
             self.store.set_subscription(uid, target, flags)
         else:
             raise ValueError("未知的订阅操作。")
         self.plugin.wake["live"].set()
         self.plugin.wake["dynamic"].set()
+        if action == "save":
+            await self.plugin.ensure_profile(uid)
         return {"subscriptions": self.store.subscriptions()}
+
+    async def account(self, payload: dict):
+        action = payload.get("action")
+        if action not in ("save", "verify", "clear"):
+            raise ValueError("未知的 B 站账号操作。")
+        return {"account": await self.plugin.update_account(action, payload.get("cookie"))}
 
     async def refresh_groups(self, payload: dict):
         return {"groups": await self.plugin.refresh_groups()}

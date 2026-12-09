@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 from pathlib import Path
@@ -15,6 +16,28 @@ from .panel import Panel
 from .store import Store
 
 PLUGIN_ID = "astrbot_plugin_bili_tongzhi"
+COOKIE_KEY = "bilibili_cookie"
+
+
+def _cookie_header(value) -> str:
+    if not isinstance(value, str) or len(value) > 8192:
+        raise ValueError("请粘贴有效的 B 站 Cookie。")
+    header = value.strip()
+    if header[:7].lower() == "cookie:":
+        header = header[7:].strip()
+    if any(not 32 <= ord(character) <= 126 for character in header):
+        raise ValueError("Cookie 应是一行请求头，请重新复制。")
+    fields = [part.strip() for part in header.split(";") if part.strip()]
+    session_values = []
+    for field in fields:
+        name, separator, content = field.partition("=")
+        if not separator or not name.strip():
+            raise ValueError("Cookie 格式无效，请复制浏览器里的 Cookie 请求头。")
+        if name.strip() == "SESSDATA":
+            session_values.append(content.strip().strip('"'))
+    if len(session_values) != 1 or not session_values[0]:
+        raise ValueError("Cookie 需要包含一个有效的 SESSDATA 字段。")
+    return "; ".join(fields)
 
 
 class BiliTongzhi(Star):
@@ -25,9 +48,14 @@ class BiliTongzhi(Star):
         directory.mkdir(parents=True, exist_ok=True)
         self.store = Store(directory / "notifications.sqlite3")
         self.status = {kind: {"checked_at": 0, "error": ""} for kind in ("live", "dynamic")}
-        self.wake = {kind: asyncio.Event() for kind in ("live", "dynamic", "delivery")}
+        self.wake = {kind: asyncio.Event() for kind in ("live", "dynamic", "delivery", "profiles")}
         self.group_names: dict[str, str] = {}
         self._group_lock = asyncio.Lock()
+        self._account_lock = asyncio.Lock()
+        self._account: dict = {}
+        self._account_error = ""
+        self._profile_checks: set[str] = set()
+        self._profile_retry_at = 0.0
         self.session = None
         self.tasks: list[asyncio.Task] = []
         self.panel = Panel(self)
@@ -37,11 +65,12 @@ class BiliTongzhi(Star):
         self.session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=12), cookie_jar=aiohttp.DummyCookieJar(),
         )
-        self.collector = BiliClient(self.session, str(self.config.get("bilibili_cookie") or ""))
+        self.collector = BiliClient(self.session, str(self.config.get(COOKIE_KEY) or ""))
         self.tasks = [
             asyncio.create_task(self._poll("live"), name=f"{PLUGIN_ID}:live"),
             asyncio.create_task(self._poll("dynamic"), name=f"{PLUGIN_ID}:dynamic"),
             asyncio.create_task(self._drain(), name=f"{PLUGIN_ID}:delivery"),
+            asyncio.create_task(self._backfill_profiles(), name=f"{PLUGIN_ID}:profiles"),
         ]
 
     async def terminate(self):
@@ -51,6 +80,103 @@ class BiliTongzhi(Star):
         if self.session is not None:
             await self.session.close()
         self.store.close()
+
+    def account_status(self) -> dict:
+        configured = bool(self.config.get(COOKIE_KEY))
+        current = self._account if configured else {}
+        return {
+            "configured": configured,
+            "verified": bool(current.get("uid")),
+            "uid": current.get("uid", ""),
+            "name": current.get("name", ""),
+            "avatar": current.get("avatar", ""),
+            "error": self._account_error if configured else "",
+        }
+
+    async def _save_cookie(self, cookie: str):
+        save = getattr(self.config, "save_config_async", None) or getattr(self.config, "save_config", None)
+        if not callable(save):
+            raise ValueError("AstrBot 配置还不能保存，请重载插件后重试。")
+        previous = self.config.get(COOKIE_KEY)
+        try:
+            self.config[COOKIE_KEY] = cookie
+            pending = save()
+            if inspect.isawaitable(pending):
+                await pending
+        except Exception:
+            if previous is None:
+                self.config.pop(COOKIE_KEY, None)
+            else:
+                self.config[COOKIE_KEY] = previous
+            raise ValueError("Cookie 保存失败，请检查 AstrBot 配置目录是否可写。") from None
+
+    async def update_account(self, action: str, value=None) -> dict:
+        async with self._account_lock:
+            if action == "clear":
+                if self.config.get(COOKIE_KEY):
+                    await self._save_cookie("")
+                if self.session is not None:
+                    self.collector = BiliClient(self.session)
+                self._account, self._account_error = {}, ""
+            else:
+                cookie = _cookie_header(value if action == "save" else self.config.get(COOKIE_KEY))
+                if self.session is None or self.session.closed:
+                    raise ValueError("插件网络尚未就绪，请稍后重试。")
+                candidate = BiliClient(self.session, cookie)
+                try:
+                    profile = await asyncio.wait_for(candidate.check_login(), timeout=9)
+                except FeedError as exc:
+                    error = str(exc)
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    error = "暂时无法连接 B 站验证 Cookie。"
+                else:
+                    if action == "save":
+                        await self._save_cookie(cookie)
+                    self.collector = candidate
+                    self._account, self._account_error = profile, ""
+                    self.wake["dynamic"].set()
+                    self.wake["profiles"].set()
+                    return self.account_status()
+                if action == "save":
+                    raise ValueError(error)
+                self._account, self._account_error = {}, error
+            return self.account_status()
+
+    async def ensure_profile(self, uid: str) -> bool:
+        """Look up uncached identity without making subscriptions depend on the profile API."""
+        if self.session is None or uid in self._profile_checks or self.store.profile_complete(uid):
+            return True
+        if time.monotonic() < self._profile_retry_at:
+            return False
+        self._profile_checks.add(uid)
+        try:
+            profile = await asyncio.wait_for(self.collector.profile(uid), timeout=5)
+            self.store.remember_profile(uid, profile)
+        except FeedError as exc:
+            if exc.rate_limited:
+                self._profile_retry_at = time.monotonic() + 120
+                return False
+        except asyncio.TimeoutError:
+            pass
+        except Exception as exc:
+            logger.warning(f"UP 主资料暂无法保存（{type(exc).__name__}）")
+        finally:
+            self._profile_checks.discard(uid)
+        return True
+
+    async def _backfill_profiles(self):
+        if self.config.get(COOKIE_KEY):
+            try:
+                await self.update_account("verify")
+            except ValueError as exc:
+                self._account_error = str(exc)
+        while True:
+            self.wake["profiles"].clear()
+            for uid in self.store.incomplete_profiles():
+                if not await self.ensure_profile(uid):
+                    break
+                await asyncio.sleep(1)
+            await self._wait("profiles", 600)
 
     def _platforms(self) -> list:
         manager = getattr(self.context, "platform_manager", None)
@@ -129,6 +255,8 @@ class BiliTongzhi(Star):
     async def _observe(self, kind: str, uids: list[str]) -> str:
         if kind == "live":
             result = await self.collector.live_states(uids)
+            for uid, event in result.items():
+                self.store.remember_profile(uid, event)
             if self.store.observe_live(result):
                 self.wake["delivery"].set()
             missing = len(set(uids) - result.keys())
@@ -145,6 +273,8 @@ class BiliTongzhi(Star):
                 if getattr(exc, "rate_limited", False):
                     raise
                 continue
+            if items:
+                self.store.remember_profile(uid, items[0])
             if self.store.observe_dynamics(uid, items):
                 self.wake["delivery"].set()
         return issues[0] if issues else ""

@@ -39,12 +39,12 @@ class Session:
         return self.responses.popleft()
 
 
-def post(dynamic_id, kind, *, name="测试账号", text="", major=None, orig=None):
+def post(dynamic_id, kind, *, name="测试账号", face="", text="", major=None, orig=None):
     return {
         "id_str": dynamic_id,
         "type": f"DYNAMIC_TYPE_{kind}",
         "modules": {
-            "module_author": {"name": name},
+            "module_author": {"name": name, "face": face},
             "module_dynamic": {"desc": {"text": text} if text else None, "major": major},
         },
         "orig": orig,
@@ -64,7 +64,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         session = Session(
             Response(200, {"code": 0, "data": {
                 "11": {"live_status": 1, "room_id": 50, "uname": "UP 主", "title": "直播",
-                       "keyframe": "//i0.hdslb.com/live.jpg"},
+                       "keyframe": "//i0.hdslb.com/live.jpg", "face": "//i2.hdslb.com/face.jpg"},
                 "12": {"live_status": 2, "room_id": 55},
             }}),
             Response(200, {"code": 0, "data": []}),
@@ -74,6 +74,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(states["11"], {
             "active": True, "name": "UP 主", "title": "直播",
             "url": "https://live.bilibili.com/50", "images": ["https://i0.hdslb.com/live.jpg"],
+            "avatar": "https://i2.hdslb.com/face.jpg",
         })
         self.assertFalse(states["12"]["active"])
         self.assertNotIn("13", states)
@@ -91,7 +92,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
             "archive": {"title": "视频标题", "desc": "视频说明", "cover": cover},
         })
         items = [
-            post("100", "WORD", text="纯文字"),
+            post("100", "WORD", face="http://i1.hdslb.com/bfs/face/sample.jpg", text="纯文字"),
             video,
             post("102", "DRAW", major={
                 "type": "MAJOR_TYPE_OPUS",
@@ -108,6 +109,8 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         client = BiliClient(session)
         text, clip, picture, forward = await client.dynamics("20")
         self.assertEqual(text["text"], "纯文字")
+        self.assertEqual(text["avatar"], "https://i1.hdslb.com/bfs/face/sample.jpg")
+        self.assertEqual(forward["avatar"], "")
         self.assertEqual((clip["title"], clip["images"]), ("视频标题", [cover]))
         self.assertEqual((picture["text"], picture["images"]), ("图片说明", [photo]))
         self.assertEqual(forward["url"], "https://t.bilibili.com/103")
@@ -120,6 +123,66 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["headers"]["Cookie"], "buvid3=guest-identifier")
         self.assertEqual(request["params"]["host_mid"], "21")
         self.assertIn("w_rid", request["params"])
+
+    async def test_check_login_returns_public_fields_only(self):
+        secret = "fixture-only"
+        cookie = f"buvid3=guest; SESSDATA={secret}"
+        session = Session(Response(200, {"code": 0, "data": {
+            "isLogin": True, "mid": 9007199254740993123, "uname": "我的账号",
+            "face": "//i2.hdslb.com/bfs/face/sample.jpg?tracking=fixture",
+            "email": "fixture@example.com",
+        }}))
+        details = await BiliClient(session, cookie).check_login()
+        self.assertEqual(details, {
+            "uid": "9007199254740993123", "name": "我的账号",
+            "avatar": "https://i2.hdslb.com/bfs/face/sample.jpg",
+        })
+        method, url, options = session.calls[0]
+        self.assertEqual((method, url), ("GET", "https://api.bilibili.com/x/web-interface/nav"))
+        self.assertEqual(options["headers"]["Cookie"], cookie)
+        self.assertFalse(options["allow_redirects"])
+
+    async def test_check_login_distinguishes_missing_and_expired_cookies(self):
+        session = Session(
+            Response(200, {"code": -101, "message": "reflected-test-value", "data": None}),
+            Response(200, {"code": 0, "data": {"isLogin": False, "mid": 2}}),
+        )
+        with self.assertRaisesRegex(FeedError, "缺少 SESSDATA"):
+            await BiliClient(session, "buvid3=anonymous").check_login()
+        self.assertEqual(session.calls, [])
+        for _ in range(2):
+            with self.assertRaisesRegex(FeedError, "无效或已过期") as error:
+                await BiliClient(session, "SESSDATA=reflected-test-value").check_login()
+            self.assertNotIn("reflected-test-value", str(error.exception))
+
+    async def test_card_preserves_long_uid_and_omits_login_cookie(self):
+        uid = "9007199254740993123"
+        session = Session(Response(200, {"code": 0, "data": {"card": {
+            "mid": uid, "name": "长 UID", "face": "https://i2.hdslb.com.invalid/avatar.png",
+        }}}))
+        details = await BiliClient(session, "SESSDATA=fixture").profile(uid)
+        self.assertEqual(details, {"uid": uid, "name": "长 UID", "avatar": ""})
+        request = session.calls[0][2]
+        self.assertEqual(request["params"], {"mid": uid})
+        self.assertNotIn("Cookie", request["headers"])
+
+    async def test_profile_fallback_and_explicit_rate_limit(self):
+        session = Session(
+            Response(404, None),
+            Response(200, {"code": 0, "data": _KEY_RESPONSE}),
+            Response(200, {"code": 0, "data": {"mid": 2, "name": "UP 主",
+                                               "face": "https://i0.biliimg.com/avatar.jpg"}}),
+            Response(429, None),
+        )
+        client = BiliClient(session, "SESSDATA=fixture")
+        details = await client.profile("2")
+        self.assertEqual(details, {"uid": "2", "name": "UP 主", "avatar": "https://i0.biliimg.com/avatar.jpg"})
+        self.assertTrue(session.calls[2][1].endswith("/x/space/wbi/acc/info"))
+        self.assertIn("w_rid", session.calls[2][2]["params"])
+        with self.assertRaises(FeedError) as error:
+            await client.profile("3")
+        self.assertTrue(error.exception.rate_limited)
+        self.assertEqual(len(session.calls), 4)
 
     async def test_ambiguity_and_rate_limits_raise(self):
         session = Session(

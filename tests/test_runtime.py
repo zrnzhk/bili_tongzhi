@@ -1,6 +1,8 @@
 import importlib
+import json
 import logging
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
@@ -17,6 +19,32 @@ OTHER = "second:GroupMessage:123"
 
 
 class StoreTests(unittest.TestCase):
+    def test_creator_table_is_added_to_existing_subscriptions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "notice.sqlite3"
+            legacy = sqlite3.connect(path)
+            try:
+                legacy.executescript("""
+                    CREATE TABLE subscription (
+                        uid TEXT NOT NULL, target TEXT NOT NULL,
+                        live INTEGER NOT NULL, end INTEGER NOT NULL, dynamic INTEGER NOT NULL,
+                        PRIMARY KEY (uid, target)
+                    );
+                    INSERT INTO subscription VALUES ('42', 'first:GroupMessage:123', 1, 0, 1);
+                """)
+            finally:
+                legacy.close()
+            updated = Store(path)
+            try:
+                self.assertEqual(updated.incomplete_profiles(), ["42"])
+                updated.remember_profile("42", {"name": "新昵称", "avatar": "https://i0.hdslb.com/bfs/face/demo.jpg"})
+                updated.remember_profile("42", {"name": "42", "avatar": ""})
+                result = updated.subscriptions()[0]
+                self.assertEqual((result["name"], result["target"], result["dynamic"]), ("新昵称", TARGET, True))
+                self.assertEqual(updated.incomplete_profiles(), [])
+            finally:
+                updated.close()
+
     def test_live_state_and_delivery_progress_survive_reopen(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "notice.sqlite3"
@@ -136,8 +164,101 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plugin_background_state_can_start_and_stop(self):
         await self.plugin.initialize()
-        self.assertEqual(len(self.plugin.tasks), 3)
+        self.assertEqual(len(self.plugin.tasks), 4)
         self.assertTrue(all(not task.done() for task in self.plugin.tasks))
+
+    async def test_long_uid_and_profile_roundtrip_on_existing_database(self):
+        uid = "922345692411223344556677"
+        self.plugin.session = SimpleNamespace(closed=False, close=AsyncMock())
+        self.plugin.collector = SimpleNamespace(profile=AsyncMock(return_value={
+            "uid": uid, "name": "测试 UP 主", "avatar": "https://i0.hdslb.com/bfs/face/example.jpg",
+        }))
+        row = {"action": "save", "new": True, "uid": f"https://space.bilibili.com/{uid}/dynamic?from=web",
+               "target": TARGET, "live": True, "end": False, "dynamic": True}
+        reply, code = await self.call("subscriptions", row)
+        self.assertEqual(code, 200)
+        subscription = reply["data"]["subscriptions"][0]
+        self.assertEqual(subscription["uid"], uid)
+        self.assertEqual(subscription["name"], "测试 UP 主")
+        self.assertTrue(subscription["avatar"].endswith("example.jpg"))
+        self.plugin.collector.profile.assert_awaited_once_with(uid)
+        _, duplicate = await self.call("subscriptions", {**row, "uid": f"UID：{uid}"})
+        self.assertEqual(duplicate, 400)
+
+        path = self.plugin.store.db.execute("PRAGMA database_list").fetchone()[2]
+        reopened = Store(path)
+        try:
+            self.assertEqual(reopened.subscriptions(), [subscription])
+        finally:
+            reopened.close()
+
+    async def test_subscription_is_saved_when_profile_lookup_fails(self):
+        self.plugin.session = SimpleNamespace(closed=False, close=AsyncMock())
+        profile = AsyncMock(side_effect=self.main.FeedError("暂不可用"))
+        self.plugin.collector = SimpleNamespace(profile=profile)
+        row = {"action": "save", "uid": "42", "target": TARGET, "live": True, "end": False, "dynamic": False}
+        reply, code = await self.call("subscriptions", row)
+        self.assertEqual(code, 200)
+        self.assertEqual(reply["data"]["subscriptions"][0]["uid"], "42")
+        self.assertEqual(reply["data"]["subscriptions"][0]["avatar"], "")
+
+    async def test_account_save_verify_failure_and_clear_never_echo_credential(self):
+        class Config(dict):
+            save_config_async = AsyncMock()
+
+        self.plugin.config = Config()
+        self.plugin.session = SimpleNamespace(closed=False, close=AsyncMock())
+        authenticated = SimpleNamespace(check_login=AsyncMock(return_value={
+            "uid": "42", "name": "测试账号", "avatar": "https://i0.hdslb.com/bfs/face/demo.jpg",
+        }))
+        rejected = SimpleNamespace(check_login=AsyncMock(side_effect=self.main.FeedError("登录凭据已失效")))
+        blank = SimpleNamespace()
+        cookie = "SESSDATA=test_fixture; bili_jct=also_fixture"
+        with patch.object(self.main, "BiliClient", side_effect=[authenticated, rejected, rejected, blank]) as factory:
+            result, code = await self.call("account", {"action": "save", "cookie": " Cookie: " + cookie})
+            self.assertEqual(code, 200)
+            self.assertEqual(self.plugin.config["bilibili_cookie"], cookie)
+            self.assertIs(self.plugin.collector, authenticated)
+            self.assertEqual(result["data"]["account"]["uid"], "42")
+            dashboard, _ = await self.call("dashboard")
+            self.assertNotIn("test_fixture", json.dumps((result, dashboard)))
+            self.plugin.config.save_config_async.assert_awaited_once()
+            self.assertEqual(factory.call_args.args[1], cookie)
+
+            result, code = await self.call("account", {"action": "save", "cookie": "SESSDATA=wrong"})
+            self.assertEqual(code, 400)
+            self.assertNotIn("wrong", json.dumps(result))
+            self.assertIs(self.plugin.collector, authenticated)
+            self.assertEqual(self.plugin.config["bilibili_cookie"], cookie)
+
+            result, code = await self.call("account", {"action": "verify"})
+            self.assertEqual(code, 200)
+            self.assertFalse(result["data"]["account"]["verified"])
+            self.assertTrue(result["data"]["account"]["configured"])
+
+            result, code = await self.call("account", {"action": "clear"})
+            self.assertEqual(code, 200)
+            self.assertFalse(result["data"]["account"]["configured"])
+            self.assertIs(self.plugin.collector, blank)
+            self.assertEqual(self.plugin.config["bilibili_cookie"], "")
+            self.assertEqual(self.plugin.config.save_config_async.await_count, 2)
+
+    async def test_failed_cookie_persistence_keeps_running_collector(self):
+        class Config(dict):
+            def save_config(self):
+                raise OSError("fixture write failure")
+
+        self.plugin.session = SimpleNamespace(closed=False, close=AsyncMock())
+        old = SimpleNamespace()
+        self.plugin.collector = old
+        self.plugin.config = Config(bilibili_cookie="SESSDATA=previous_fixture")
+        candidate = SimpleNamespace(check_login=AsyncMock(return_value={"uid": "42", "name": "示例"}))
+        with patch.object(self.main, "BiliClient", return_value=candidate):
+            result, code = await self.call("account", {"action": "save", "cookie": "SESSDATA=next_fixture"})
+        self.assertEqual(code, 400)
+        self.assertNotIn("next_fixture", json.dumps(result))
+        self.assertEqual(self.plugin.config["bilibili_cookie"], "SESSDATA=previous_fixture")
+        self.assertIs(self.plugin.collector, old)
 
 
 if __name__ == "__main__":

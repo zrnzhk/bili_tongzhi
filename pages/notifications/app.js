@@ -12,7 +12,8 @@ const dates = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: 
 const manualGroup = "manual";
 const groupExample = "例如 napcat:GroupMessage:123456789，第一段为机器人实例 ID。";
 const get = (id) => document.getElementById(id);
-const accountForm = get("subscription-form");
+const accountCookie = get("account-cookie");
+const subscriptionForm = get("subscription-form");
 const subscriptionDialog = get("subscription-dialog");
 const trialDialog = get("trial-dialog");
 const templateText = get("template-text");
@@ -100,6 +101,9 @@ async function loadDashboard() {
       connected = true;
     }
     data = await request("dashboard");
+    accountCookie.value = "";
+    feedback("account-message");
+    renderAccount();
     renderGroups();
     renderTemplate();
     workspace.hidden = false;
@@ -124,6 +128,63 @@ function badge(label, tone = "") {
   const node = element("span", "badge", label);
   node.dataset.tone = tone;
   return node;
+}
+
+function profile({ name, uid, avatar }, fallbackName, fallbackInitial) {
+  const row = element("div", "profile");
+  const portrait = element("span", "portrait", name ? Array.from(name)[0] : fallbackInitial);
+  portrait.setAttribute("aria-hidden", "true");
+  if (/^https:\/\/(?:[a-z0-9-]+\.)*(?:hdslb\.com|biliimg\.com)\//i.test(avatar ?? "")) {
+    const image = element("img");
+    image.alt = "";
+    image.referrerPolicy = "no-referrer";
+    image.loading = "lazy";
+    image.addEventListener("error", () => image.remove(), { once: true });
+    image.src = avatar;
+    portrait.append(image);
+  }
+  const identity = element("div", "profile-details");
+  identity.append(element("strong", "", name || fallbackName));
+  if (uid) identity.append(element("div", "muted numeric", `UID ${uid}`));
+  row.append(portrait, identity);
+  return row;
+}
+
+function renderAccount() {
+  const account = data.account ?? {};
+  const { configured, verified, uid, error } = account;
+  const state = get("account-state");
+  state.textContent = verified ? "已登录" : error ? "验证失败" : configured ? "已保存，待验证" : "未登录";
+  state.dataset.tone = verified ? "good" : error ? "warn" : "";
+
+  const accountProfile = get("account-profile");
+  accountProfile.hidden = !uid;
+  accountProfile.replaceChildren(...(uid ? [profile(account, "B 站用户", "B")] : []));
+  const errorLine = get("account-error");
+  errorLine.textContent = error || "";
+  errorLine.hidden = !error;
+  get("verify-cookie").hidden = !configured;
+  get("clear-cookie").hidden = !configured;
+}
+
+function updateAccount(action) {
+  const controls = get("account-controls");
+  const clearing = action === "clear";
+  const saving = action === "save";
+  const payload = { action };
+  if (saving) payload.cookie = accountCookie.value.trim();
+  accountCookie.value = "";
+  return runAction(controls, "account-message", clearing ? "正在清除 Cookie…" : "正在验证 B 站账号…", async () => {
+    const result = await request("account", payload);
+    data.account = result.account;
+    renderAccount();
+    if (!result.account.verified && !clearing) {
+      feedback("account-message");
+    } else {
+      const message = clearing ? "Cookie 已清除。" : saving ? "Cookie 已保存，B 站账号已登录。" : "B 站账号验证通过。";
+      feedback("account-message", message, "good");
+    }
+  });
 }
 
 function describeTarget(target) {
@@ -173,8 +234,7 @@ function renderSubscriptions() {
   get("subscription-empty").hidden = data.subscriptions.length > 0;
   get("subscription-list").replaceChildren(...data.subscriptions.map((item) => {
     const row = element("li");
-    const identity = element("div");
-    identity.append(element("div", "muted", "UP 主 UID"), element("strong", "numeric", item.uid));
+    const identity = profile(item, "UP 主", "UP");
     const recipient = describeTarget(item.target);
     const group = element("div", "subscription-group", recipient.label);
     group.title = item.target;
@@ -241,7 +301,7 @@ function toggleRemoveConfirmation(show) {
 function openSubscription(item) {
   editingSubscription = item;
   const editing = Boolean(item);
-  accountForm.reset();
+  subscriptionForm.reset();
   get("subscription-dialog-title").textContent = editing ? "编辑订阅" : "新增订阅";
   const uid = get("subscription-uid");
   uid.value = item?.uid ?? "";
@@ -252,7 +312,7 @@ function openSubscription(item) {
   get("subscription-manual").disabled = editing;
   if (editing) {
     get("subscription-current-group").value = item.target;
-    for (const kind of Object.keys(kinds)) accountForm.elements.namedItem(kind).checked = Boolean(item[kind]);
+    for (const kind of Object.keys(kinds)) subscriptionForm.elements.namedItem(kind).checked = Boolean(item[kind]);
   } else {
     renderGroupPicker("subscription");
   }
@@ -260,7 +320,7 @@ function openSubscription(item) {
   toggleRemoveConfirmation(false);
   feedback("subscription-message");
   subscriptionDialog.showModal();
-  (editing ? accountForm.elements.namedItem("live") : uid).focus();
+  (editing ? subscriptionForm.elements.namedItem("live") : uid).focus();
 }
 
 function saveSubscription(action) {
@@ -268,11 +328,8 @@ function saveSubscription(action) {
   return runAction(get("subscription-controls"), "subscription-message", removing ? "正在删除订阅…" : "正在保存订阅…", async () => {
     const uid = editingSubscription?.uid ?? get("subscription-uid").value.trim();
     const target = editingSubscription?.target ?? selectedTarget("subscription");
-    const payload = { action, uid, target };
-    for (const kind of Object.keys(kinds)) payload[kind] = accountForm.elements.namedItem(kind).checked;
-    if (!editingSubscription && data.subscriptions.some((entry) => String(entry.uid) === uid && entry.target === target)) {
-      throw new Error("此 UP 主已订阅到该群，可在列表中编辑现有订阅。");
-    }
+    const payload = { action, uid, target, new: !editingSubscription };
+    for (const kind of Object.keys(kinds)) payload[kind] = subscriptionForm.elements.namedItem(kind).checked;
     const result = await request("subscriptions", payload);
     data.subscriptions = result.subscriptions;
     subscriptionDialog.close();
@@ -384,6 +441,12 @@ function openTrial() {
 
 get("reload-dashboard").addEventListener("click", loadDashboard);
 get("retry-dashboard").addEventListener("click", loadDashboard);
+get("account-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  updateAccount("save");
+});
+get("verify-cookie").addEventListener("click", () => updateAccount("verify"));
+get("clear-cookie").addEventListener("click", () => updateAccount("clear"));
 get("refresh-groups").addEventListener("click", (event) => {
   runAction(event.currentTarget, "group-message", "正在获取 QQ 群…", async () => {
     const result = await request("groups/refresh", {});
@@ -393,7 +456,7 @@ get("refresh-groups").addEventListener("click", (event) => {
   });
 });
 get("add-subscription").addEventListener("click", () => openSubscription());
-accountForm.addEventListener("submit", (event) => {
+subscriptionForm.addEventListener("submit", (event) => {
   event.preventDefault();
   saveSubscription("save");
 });
