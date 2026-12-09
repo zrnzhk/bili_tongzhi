@@ -4,6 +4,7 @@ import asyncio
 import base64
 import logging
 from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from string import Formatter
 from typing import TYPE_CHECKING
@@ -17,22 +18,25 @@ if TYPE_CHECKING:
 
 
 VARIABLES = {
-    "live": ("name", "title", "url"),
-    "end": ("name", "title", "url"),
-    "dynamic": ("name", "action", "title", "text", "url"),
+    "live": ("name", "action", "title", "url"),
+    "dynamic": ("published_at", "name", "action", "title", "text", "url"),
 }
 
+DYNAMIC_TIME_LINE = "发布时间：{published_at}"
+MAX_TEMPLATE_TEXT = 3000
+
 DEFAULTS = {
-    "live": {"text": "🔴 {name} 开播了\n{title}\n{url}", "images": True, "position": "after"},
-    "end": {"text": "⚫ {name} 下播了\n{url}", "images": False, "position": "after"},
+    "live": {"text": "{name} {action}\n{title}\n{url}", "images": True, "position": "after"},
     "dynamic": {
-        "text": "{name} {action}\n{title}\n{text}\n{url}",
+        "text": DYNAMIC_TIME_LINE + "\n{name} {action}\n{title}\n{text}\n{url}",
         "images": True,
         "position": "after",
     },
 }
 
 _FIELD_DEFAULTS = {"name": "UP 主", "action": "发布了新动态"}
+_LIVE_ACTIONS = {"live": "开播了", "end": "下播了"}
+_CHINA_TIME = timezone(timedelta(hours=8))
 _DATA_PNG = "data:image/png;base64,"
 _CDN_HOSTS = {
     f"i{index}.{domain}" for index in range(3) for domain in ("hdslb.com", "biliimg.com")
@@ -49,17 +53,21 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def validate_template(kind: str, template: Mapping) -> dict:
-    if not isinstance(kind, str) or kind not in DEFAULTS:
+    template_kind = "live" if kind == "end" else kind
+    if not isinstance(template_kind, str) or template_kind not in DEFAULTS:
         raise ValueError("未知的通知类型")
-    if not isinstance(template, Mapping) or template.keys() - DEFAULTS[kind].keys():
+    default = DEFAULTS[template_kind]
+    if not isinstance(template, Mapping) or template.keys() - default.keys():
         raise ValueError("模板只接受 text、images 和 position")
 
-    validated = {**DEFAULTS[kind], **template}
+    validated = {**default, **template}
+    if kind == "end" and "images" not in template:
+        validated["images"] = False
     text = validated["text"]
     if not isinstance(text, str) or not text.strip():
         raise ValueError("模板正文不能为空")
-    if len(text) > 3000:
-        raise ValueError("模板正文最多 3000 个字符")
+    if len(text) > MAX_TEMPLATE_TEXT:
+        raise ValueError(f"模板正文最多 {MAX_TEMPLATE_TEXT} 个字符")
     if not isinstance(validated["images"], bool):
         raise ValueError("图片开关必须为布尔值")
     if validated["position"] not in ("before", "after"):
@@ -69,22 +77,37 @@ def validate_template(kind: str, template: Mapping) -> dict:
         fields = list(Formatter().parse(text))
     except ValueError as exc:
         raise ValueError("模板花括号格式错误，字面花括号请使用 {{ 或 }}") from exc
+    variables = VARIABLES[template_kind]
     for _, name, spec, conversion in fields:
-        if name is not None and (name not in VARIABLES[kind] or spec or conversion):
-            raise ValueError(f"无效模板变量，可用变量：{', '.join(VARIABLES[kind])}")
+        if name is not None and (name not in variables or spec or conversion):
+            raise ValueError(f"无效模板变量，可用变量：{', '.join(variables)}")
     return validated
+
+
+def _published_at(value) -> str:
+    if type(value) is int and value > 0:
+        try:
+            return datetime.fromtimestamp(value, _CHINA_TIME).strftime("%Y-%m-%d %H:%M:%S")
+        except (OverflowError, OSError, ValueError):
+            pass
+    return "未知"
 
 
 def render(kind: str, template: Mapping | None, event: Mapping) -> dict:
     settings = validate_template(kind, {} if template is None else template)
+    template_kind = "live" if kind == "end" else kind
     values = {}
-    for name in VARIABLES[kind]:
+    for name in VARIABLES[template_kind]:
         value = event.get(name)
         cleaned = value.strip() if isinstance(value, str) else ""
         values[name] = cleaned or _FIELD_DEFAULTS.get(name, "")
+    if kind == "dynamic":
+        values["published_at"] = _published_at(event.get("published_at"))
+    else:
+        values["action"] = _LIVE_ACTIONS[kind]
     text = settings["text"].format_map(values).strip()
     if not text:
-        text = DEFAULTS[kind]["text"].format_map(values).strip()
+        text = DEFAULTS[template_kind]["text"].format_map(values).strip()
 
     images = event.get("images", []) if settings["images"] else []
     if not isinstance(images, (list, tuple)):
@@ -104,7 +127,7 @@ def _sample_image(color: str) -> str:
 
 
 def sample(kind: str) -> dict:
-    if not isinstance(kind, str) or kind not in DEFAULTS:
+    if not isinstance(kind, str) or (kind not in DEFAULTS and kind != "end"):
         raise ValueError("未知的通知类型")
     if kind == "dynamic":
         return {
@@ -112,6 +135,7 @@ def sample(kind: str) -> dict:
             "action": "发布了新动态",
             "title": "动态示例",
             "text": "这是一条用于预览模板的图文动态。",
+            "published_at": 1767241800,  # 2026-01-01 12:30:00 北京时间
             "url": "https://www.bilibili.com/",
             "images": [_sample_image("#00a1d6"), _sample_image("#fb7299")],
         }

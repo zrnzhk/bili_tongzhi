@@ -103,6 +103,33 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 delivery.validate_template("live", {"text": text})
 
+    def test_dynamic_publish_time_starts_default_text_in_china_time(self):
+        sample = delivery.sample("dynamic")
+        self.assertEqual(
+            delivery.render("dynamic", None, sample)["text"].splitlines()[0],
+            "发布时间：2026-01-01 12:30:00",
+        )
+        for timestamp in (None, 0, -1, True, "1767241800", 10**100):
+            with self.subTest(timestamp=timestamp):
+                notice = delivery.render("dynamic", None, {"published_at": timestamp})
+                self.assertEqual(notice["text"].splitlines()[0], "发布时间：未知")
+
+    def test_one_live_template_renders_both_actions_with_explicit_image_setting(self):
+        self.assertEqual(set(delivery.DEFAULTS), {"live", "dynamic"})
+        self.assertEqual(set(delivery.VARIABLES), {"live", "dynamic"})
+        sample = delivery.sample("live")
+        live_notice = delivery.render("live", None, sample)
+        end_notice = delivery.render("end", None, sample)
+        self.assertEqual(live_notice["text"].splitlines()[0], "示例主播 开播了")
+        self.assertEqual(end_notice["text"].splitlines()[0], "示例主播 下播了")
+        self.assertEqual(live_notice["images"], sample["images"])
+        self.assertEqual(end_notice["images"], [])
+
+        shared = {"text": "{name}刚刚{action}", "images": True}
+        self.assertEqual(delivery.render("live", shared, sample)["text"], "示例主播刚刚开播了")
+        self.assertEqual(delivery.render("end", shared, sample)["text"], "示例主播刚刚下播了")
+        self.assertEqual(delivery.render("end", shared, sample)["images"], sample["images"])
+
 
 if __name__ == "__main__":
     unittest.main()

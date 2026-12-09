@@ -3,7 +3,7 @@
     "description": "B 站动态接口 Cookie",
     "type": "string",
     "default": "",
-    "hint": "也可在哔哩通知台的 B 站账号区保存和验证 Cookie。留空时使用匿名请求。"
+    "hint": "也可在哔哩控制台的 B 站账号区保存和验证 Cookie。留空时使用匿名请求。"
   },
   "live_interval": {
     "description": "直播检查间隔（秒）",

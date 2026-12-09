@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>B 站通知</title>
+    <title>哔哩控制台</title>
     <link rel="stylesheet" href="./style.css">
     <script type="module" src="./app.js"></script>
   </head>
@@ -13,7 +13,7 @@
         <div class="masthead-title">
           <div class="signal-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
           <div>
-            <h1>B 站通知</h1>
+            <h1>哔哩控制台</h1>
             <p>管理 UP 主的直播和动态通知，按 QQ 群设置接收范围。</p>
           </div>
         </div>
@@ -76,18 +76,18 @@
               <header class="panel-header">
                 <div>
                   <h2 id="template-title">通知模板</h2>
-                  <p class="muted">分别编辑开播、下播和动态通知。</p>
+                  <p class="muted">同一份直播模板用于开播和下播通知。</p>
                 </div>
               </header>
               <fieldset id="template-kinds" class="segments">
                 <legend class="visually-hidden">模板类型</legend>
-                <label><input type="radio" name="kind" value="live" checked><span>开播</span></label>
-                <label><input type="radio" name="kind" value="end"><span>下播</span></label>
+                <label><input type="radio" name="kind" value="live" checked><span>直播</span></label>
                 <label><input type="radio" name="kind" value="dynamic"><span>动态</span></label>
               </fieldset>
               <form id="template-form" class="template-form">
                 <fieldset id="template-controls" class="form-controls">
                   <legend class="visually-hidden">模板设置</legend>
+                  <p id="legacy-live-template-note" class="muted" hidden>当前仍使用旧版模板。保存后，开播和下播共用当前模板。用 <code>{action}</code> 区分两种状态。</p>
                   <div class="field">
                     <div class="label-row">
                       <label for="template-text">消息内容</label>
@@ -122,6 +122,20 @@
                   </div>
                   <div id="preview-content" class="preview-content"></div>
                 </section>
+              </form>
+              <form id="blocked-keyword-form" class="keyword-form" hidden>
+                <fieldset id="blocked-keyword-controls" class="form-controls">
+                  <legend class="visually-hidden">动态过滤设置</legend>
+                  <div class="field">
+                    <label for="blocked-keywords">动态屏蔽词</label>
+                    <p id="blocked-keyword-hint" class="muted">每行填一个词。动态标题或正文（含转发内容）命中任一词时跳过推送。</p>
+                    <textarea id="blocked-keywords" rows="3" placeholder="例如：广告合作" aria-describedby="blocked-keyword-hint" spellcheck="false"></textarea>
+                  </div>
+                  <div class="form-actions">
+                    <button class="button secondary" type="submit">保存屏蔽词</button>
+                  </div>
+                </fieldset>
+                <p id="blocked-keyword-message" class="feedback" role="status" hidden></p>
               </form>
             </section>
           </div>
@@ -197,8 +211,7 @@
           <fieldset class="subscription-types">
             <legend>通知类型</legend>
             <div class="actions">
-              <label class="check-label"><input type="checkbox" name="live" checked>开播</label>
-              <label class="check-label"><input type="checkbox" name="end" checked>下播</label>
+              <label class="check-label"><input type="checkbox" name="live" checked>直播</label>
               <label class="check-label"><input type="checkbox" name="dynamic" checked>动态</label>
             </div>
           </fieldset>

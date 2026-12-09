@@ -37,6 +37,7 @@ class Panel:
             ("dashboard", "GET", self.dashboard, "通知面板数据"),
             ("subscriptions", "POST", self.subscriptions, "保存或移除订阅"),
             ("account", "POST", self.account, "管理 B 站登录凭据"),
+            ("blocked-keywords", "POST", self.save_blocked_keywords, "保存动态屏蔽词"),
             ("groups/refresh", "POST", self.refresh_groups, "刷新 QQ 群列表"),
             ("templates", "POST", self.save_template, "保存通知模板"),
             ("preview", "POST", self.preview, "预览图文通知"),
@@ -75,8 +76,10 @@ class Panel:
             "groups": self.plugin.groups(subscriptions),
             "account": self.plugin.account_status(),
             "templates": self.store.templates(DEFAULTS),
+            "legacy_live_templates": self.store.legacy_live_templates(),
             "defaults": DEFAULTS,
             "variables": VARIABLES,
+            "blocked_keywords": self.store.blocked_keywords(),
             "status": {**self.plugin.status, "pending": self.store.pending()},
             "recent": self.store.recent(),
         }
@@ -91,12 +94,12 @@ class Panel:
             if (target.split(":", 1)[0] not in self.plugin.onebot_instances()
                     and not any(row["target"] == target for row in self.store.subscriptions())):
                 raise ValueError("未找到该 aiocqhttp 实例。")
-            flags = tuple(payload.get(key) for key in ("live", "end", "dynamic"))
-            if any(type(value) is not bool for value in flags):
-                raise ValueError("请选择开播、下播和动态开关。")
+            live, end, dynamic = payload.get("live"), payload.get("end", False), payload.get("dynamic")
+            if any(type(value) is not bool for value in (live, end, dynamic)):
+                raise ValueError("请选择直播和动态开关。")
             if payload.get("new") is True and self.store.has_subscription(uid, target):
                 raise ValueError("这个 UP 主已订阅到该群，请在原订阅中编辑。")
-            self.store.set_subscription(uid, target, flags)
+            self.store.set_subscription(uid, target, (live or end, dynamic))
         else:
             raise ValueError("未知的订阅操作。")
         self.plugin.wake["live"].set()
@@ -114,14 +117,36 @@ class Panel:
     async def refresh_groups(self, payload: dict):
         return {"groups": await self.plugin.refresh_groups()}
 
-    async def save_template(self, payload: dict):
+    async def save_blocked_keywords(self, payload: dict):
+        raw = payload.get("keywords")
+        if not isinstance(raw, list) or len(raw) > 100:
+            raise ValueError("最多保存 100 个动态屏蔽词。")
+        keywords = {}
+        for item in raw:
+            if not isinstance(item, str) or len(item) > 80 or "\n" in item or "\r" in item:
+                raise ValueError("每行请输入一个不超过 80 个字符的屏蔽词。")
+            if term := item.strip():
+                keywords.setdefault(term.casefold(), term)
+        saved = list(keywords.values())
+        self.store.set_blocked_keywords(saved)
+        return {"blocked_keywords": saved}
+
+    @staticmethod
+    def _template_kind(payload: dict) -> str:
         kind = payload.get("kind")
+        if kind not in ("live", "dynamic"):
+            raise ValueError("请选择直播或动态模板。")
+        return kind
+
+    async def save_template(self, payload: dict):
+        kind = self._template_kind(payload)
         template = validate_template(kind, payload.get("template"))
         self.store.set_template(kind, template)
-        return {"templates": self.store.templates(DEFAULTS)}
+        return {"templates": self.store.templates(DEFAULTS),
+                "legacy_live_templates": self.store.legacy_live_templates()}
 
     async def preview(self, payload: dict):
-        kind = payload.get("kind")
+        kind = self._template_kind(payload)
         template = validate_template(kind, payload.get("template"))
         return render(kind, template, sample(kind))
 

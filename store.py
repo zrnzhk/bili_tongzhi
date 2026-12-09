@@ -6,6 +6,15 @@ import json
 import sqlite3
 import time
 
+from .delivery import DYNAMIC_TIME_LINE, MAX_TEMPLATE_TEXT
+
+
+def matches_blocked_keyword(event: dict, keywords: list[str]) -> bool:
+    if not keywords:
+        return False
+    text = "\n".join(str(event.get(key) or "") for key in ("title", "text")).casefold()
+    return any(keyword.casefold() in text for keyword in keywords)
+
 
 class Store:
     def __init__(self, path):
@@ -28,6 +37,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS template (
                 kind TEXT PRIMARY KEY, settings TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS setting (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS outbox (
                 id INTEGER PRIMARY KEY, uid TEXT NOT NULL, target TEXT NOT NULL,
                 kind TEXT NOT NULL, payload TEXT NOT NULL,
@@ -40,6 +52,18 @@ class Store:
                 status TEXT NOT NULL, at REAL NOT NULL, images INTEGER NOT NULL
             );
         """)
+        if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            with self.db:
+                row = self.db.execute("SELECT settings FROM template WHERE kind='dynamic'").fetchone()
+                if row:
+                    settings = json.loads(row[0])
+                    old_text = settings["text"]
+                    updated = f"{DYNAMIC_TIME_LINE}\n{old_text}"
+                    if not old_text.startswith(f"{DYNAMIC_TIME_LINE}\n") and len(updated) <= MAX_TEMPLATE_TEXT:
+                        settings["text"] = updated
+                        self.db.execute("UPDATE template SET settings=? WHERE kind='dynamic'",
+                                        (json.dumps(settings, ensure_ascii=False),))
+                self.db.execute("PRAGMA user_version = 1")
 
     def close(self):
         self.db.close()
@@ -49,8 +73,8 @@ class Store:
             SELECT subscription.*, creator.name, creator.avatar FROM subscription
             LEFT JOIN creator USING (uid) ORDER BY length(subscription.uid), subscription.uid, target
         """)
-        return [dict(uid=row["uid"], target=row["target"], live=bool(row["live"]),
-                     end=bool(row["end"]), dynamic=bool(row["dynamic"]),
+        return [dict(uid=row["uid"], target=row["target"], live=bool(row["live"] or row["end"]),
+                     dynamic=bool(row["dynamic"]),
                      name=row["name"] or "", avatar=row["avatar"] or "") for row in rows]
 
     def has_subscription(self, uid: str, target: str) -> bool:
@@ -92,7 +116,7 @@ class Store:
         ).fetchone()
         return bool(row[0]), bool(row[1])
 
-    def set_subscription(self, uid: str, target: str, settings: tuple[bool, bool, bool] | None):
+    def set_subscription(self, uid: str, target: str, settings: tuple[bool, bool] | None):
         with self.db:
             before = self._watchers(uid)
             if settings is None:
@@ -101,12 +125,14 @@ class Store:
                     DELETE FROM creator WHERE uid=? AND NOT EXISTS (SELECT 1 FROM subscription WHERE uid=?)
                 """, (uid, uid))
             else:
+                live, dynamic = settings
                 self.db.execute("""
                     INSERT INTO subscription VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(uid, target) DO UPDATE SET live=excluded.live,
                         end=excluded.end, dynamic=excluded.dynamic
-                """, (uid, target, *settings))
-                disabled = [(uid, target, kind) for kind, active in zip(("live", "end", "dynamic"), settings)
+                """, (uid, target, live, live, dynamic))
+                disabled = [(uid, target, kind) for kind, active in (
+                    ("live", live), ("end", live), ("dynamic", dynamic))
                             if not active]
                 self.db.executemany("DELETE FROM outbox WHERE uid=? AND target=? AND kind=?", disabled)
             after = self._watchers(uid)
@@ -132,10 +158,10 @@ class Store:
 
     def _enqueue(self, uid: str, kind: str, event: dict):
         # kind is an internal constant; do not accept it from a request body.
-        column = {"live": "live", "end": "end", "dynamic": "dynamic"}[kind]
+        condition = "dynamic" if kind == "dynamic" else "(live OR end)"
         self.db.execute(f"""
             INSERT INTO outbox(uid, target, kind, payload)
-            SELECT uid, target, ?, ? FROM subscription WHERE uid=? AND {column}
+            SELECT uid, target, ?, ? FROM subscription WHERE uid=? AND {condition}
         """, (kind, json.dumps(event, ensure_ascii=False), uid))
 
     def observe_live(self, results: dict[str, dict]):
@@ -167,26 +193,55 @@ class Store:
         highest = max(unique, default=0)
         if previous is not None and highest <= int(previous):
             return False
+        keywords = self.blocked_keywords()
+        queued = False
         with self.db:
             self._set_cursor(uid, "dynamic", str(highest))
             if previous is not None:
                 for item_id in sorted(unique):
-                    if item_id > int(previous):
-                        self._enqueue(uid, "dynamic", unique[item_id])
-        return previous is not None
+                    event = unique[item_id]
+                    if item_id > int(previous) and not matches_blocked_keyword(event, keywords):
+                        self._enqueue(uid, "dynamic", event)
+                        queued = True
+        return queued
 
     def templates(self, defaults: dict) -> dict:
-        result = {kind: settings.copy() for kind, settings in defaults.items()}
-        for row in self.db.execute("SELECT * FROM template"):
-            if row["kind"] in result:
-                result[row["kind"]] = json.loads(row["settings"])
-        return result
+        saved = {row["kind"]: json.loads(row["settings"]) for row in self.db.execute("SELECT * FROM template")}
+        return {
+            "live": saved.get("live_shared") or saved.get("live") or saved.get("end") or defaults["live"].copy(),
+            "dynamic": saved.get("dynamic") or defaults["dynamic"].copy(),
+        }
+
+    def legacy_live_templates(self) -> bool:
+        kinds = {row[0] for row in self.db.execute("SELECT kind FROM template")}
+        return "live_shared" not in kinds and bool(kinds.intersection(("live", "end")))
+
+    def delivery_template(self, kind: str) -> dict | None:
+        row = self.db.execute("""
+            SELECT settings FROM template
+            WHERE kind=? OR (? IN ('live','end') AND kind='live_shared')
+            ORDER BY kind='live_shared' DESC LIMIT 1
+        """, (kind, kind)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def set_template(self, kind: str, settings: dict):
+        if kind == "live":
+            kind = "live_shared"
         with self.db:
             self.db.execute("""
                 INSERT INTO template VALUES (?, ?) ON CONFLICT(kind) DO UPDATE SET settings=excluded.settings
             """, (kind, json.dumps(settings, ensure_ascii=False)))
+
+    def blocked_keywords(self) -> list[str]:
+        row = self.db.execute("SELECT value FROM setting WHERE key='blocked_keywords'").fetchone()
+        return json.loads(row[0]) if row else []
+
+    def set_blocked_keywords(self, keywords: list[str]):
+        with self.db:
+            self.db.execute("""
+                INSERT INTO setting VALUES ('blocked_keywords', ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """, (json.dumps(keywords, ensure_ascii=False),))
 
     def pending(self) -> int:
         return self.db.execute("SELECT count(*) FROM outbox").fetchone()[0]

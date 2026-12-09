@@ -144,6 +144,7 @@ def _dynamic_content(item: dict) -> tuple[dict, str, str, list[str]]:
 
 def _parse_dynamic(item: dict, dynamic_id: str, uid: str) -> dict:
     author, title, text, images = _dynamic_content(item)
+    published_at = _numeric_id(author.get("pub_ts"))
     forwarded = item.get("type") == "DYNAMIC_TYPE_FORWARD"
     original = _object(item.get("orig"))
     if forwarded and original:
@@ -158,6 +159,7 @@ def _parse_dynamic(item: dict, dynamic_id: str, uid: str) -> dict:
         "id": dynamic_id,
         "name": _string(author.get("name")) or uid,
         "avatar": _avatar_url(author.get("face")),
+        "published_at": int(published_at) if 0 < len(published_at) <= 12 else None,
         "title": title,
         "text": text,
         "action": _string(author.get("pub_action")) or (

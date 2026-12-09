@@ -1,9 +1,10 @@
-const kinds = { live: "开播", end: "下播", dynamic: "动态" };
+const kinds = { live: "直播", dynamic: "动态" };
 const deliveryStates = {
   sent: ["已提交", "good"],
   partial: ["部分图片未发送", "warn"],
   failed: ["失败", "error"],
   retry: ["等待重试", "warn"],
+  blocked: ["屏蔽词已拦截", "warn"],
   test_sent: ["试发已提交", "good"],
   test_partial: ["试发部分图片未发送", "warn"],
   test_failed: ["试发失败", "error"],
@@ -17,6 +18,7 @@ const subscriptionForm = get("subscription-form");
 const subscriptionDialog = get("subscription-dialog");
 const trialDialog = get("trial-dialog");
 const templateText = get("template-text");
+const blockedKeywords = get("blocked-keywords");
 const templatesDraft = new Map();
 let bridge;
 let connected = false;
@@ -103,6 +105,8 @@ async function loadDashboard() {
     data = await request("dashboard");
     accountCookie.value = "";
     feedback("account-message");
+    blockedKeywords.value = (data.blocked_keywords ?? []).join("\n");
+    feedback("blocked-keyword-message");
     renderAccount();
     renderGroups();
     renderTemplate();
@@ -211,7 +215,7 @@ function renderActivity() {
     const [label, tone] = deliveryStates[status] ?? ["状态未知", ""];
     const item = element("li");
     const heading = element("div", "label-row");
-    heading.append(element("strong", "", kinds[kind] ?? "通知"), badge(label, tone));
+    heading.append(element("strong", "", kinds[kind === "end" ? "live" : kind] ?? "通知"), badge(label, tone));
     const recipient = element("p", "muted", describeTarget(target).label);
     recipient.title = target;
     const time = timestamp(at);
@@ -373,6 +377,8 @@ function writeTemplate(template) {
 }
 
 function renderTemplate() {
+  get("blocked-keyword-form").hidden = templateKind !== "dynamic";
+  get("legacy-live-template-note").hidden = templateKind !== "live" || !data.legacy_live_templates;
   writeTemplate(currentTemplate());
   const variables = data.variables[templateKind];
   get("variable-help").textContent = variables.length ? "点击变量可插入当前光标位置。" : "此模板没有可插入的变量。";
@@ -417,8 +423,9 @@ async function templateAction(save) {
     if (save) {
       const result = await request("templates", { kind, template });
       data.templates = result.templates;
+      if (kind === "live") data.legacy_live_templates = false;
       templatesDraft.delete(kind);
-      writeTemplate(currentTemplate());
+      renderTemplate();
       feedback("template-message", "已保存模板。", "good");
     } else {
       renderPreview(await request("preview", { kind, template }));
@@ -488,6 +495,16 @@ get("template-form").addEventListener("submit", (event) => {
 });
 get("preview-template").addEventListener("click", () => templateAction(false));
 get("open-trial").addEventListener("click", openTrial);
+get("blocked-keyword-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  runAction(get("blocked-keyword-controls"), "blocked-keyword-message", "正在保存屏蔽词…", async () => {
+    const keywords = blockedKeywords.value.split("\n").map((line) => line.trim()).filter(Boolean);
+    const result = await request("blocked-keywords", { keywords });
+    data.blocked_keywords = result.blocked_keywords;
+    blockedKeywords.value = data.blocked_keywords.join("\n");
+    feedback("blocked-keyword-message", "已保存屏蔽词。", "good");
+  });
+});
 get("trial-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.currentTarget;

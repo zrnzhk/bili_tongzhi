@@ -1,7 +1,7 @@
 import unittest
 from collections import deque
 
-from collector import BiliClient, FeedError, _sign_wbi, _wbi_key
+from collector import BiliClient, FeedError, _parse_dynamic, _sign_wbi, _wbi_key
 
 
 _KEY_RESPONSE = {
@@ -39,12 +39,15 @@ class Session:
         return self.responses.popleft()
 
 
-def post(dynamic_id, kind, *, name="测试账号", face="", text="", major=None, orig=None):
+def post(dynamic_id, kind, *, name="测试账号", face="", text="", major=None, orig=None, pub_ts=None):
+    author = {"name": name, "face": face}
+    if pub_ts is not None:
+        author["pub_ts"] = pub_ts
     return {
         "id_str": dynamic_id,
         "type": f"DYNAMIC_TYPE_{kind}",
         "modules": {
-            "module_author": {"name": name, "face": face},
+            "module_author": author,
             "module_dynamic": {"desc": {"text": text} if text else None, "major": major},
         },
         "orig": orig,
@@ -87,18 +90,19 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
     async def test_guest_dynamics_parse_text_images_video_and_forward(self):
         photo = "https://i0.hdslb.com/photo.png"
         cover = "https://i0.hdslb.com/cover.jpg"
-        video = post("101", "AV", name="原作者", major={
+        video = post("101", "AV", name="原作者", pub_ts=1700000001, major={
             "type": "MAJOR_TYPE_ARCHIVE",
             "archive": {"title": "视频标题", "desc": "视频说明", "cover": cover},
         })
         items = [
-            post("100", "WORD", face="http://i1.hdslb.com/bfs/face/sample.jpg", text="纯文字"),
+            post("100", "WORD", face="http://i1.hdslb.com/bfs/face/sample.jpg", text="纯文字",
+                 pub_ts=1700000000),
             video,
             post("102", "DRAW", major={
                 "type": "MAJOR_TYPE_OPUS",
                 "opus": {"summary": {"text": "图片说明"}, "pics": [{"url": photo}]},
             }),
-            post("103", "FORWARD", text="转发理由", orig=video),
+            post("103", "FORWARD", text="转发理由", orig=video, pub_ts="1700000003"),
         ]
         session = Session(
             Response(200, {"code": 0, "data": {"b_3": "guest-identifier"}}),
@@ -110,7 +114,10 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         text, clip, picture, forward = await client.dynamics("20")
         self.assertEqual(text["text"], "纯文字")
         self.assertEqual(text["avatar"], "https://i1.hdslb.com/bfs/face/sample.jpg")
+        self.assertEqual(text["published_at"], 1700000000)
+        self.assertIsNone(picture["published_at"])
         self.assertEqual(forward["avatar"], "")
+        self.assertEqual(forward["published_at"], 1700000003)
         self.assertEqual((clip["title"], clip["images"]), ("视频标题", [cover]))
         self.assertEqual((picture["text"], picture["images"]), ("图片说明", [photo]))
         self.assertEqual(forward["url"], "https://t.bilibili.com/103")
@@ -123,6 +130,12 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["headers"]["Cookie"], "buvid3=guest-identifier")
         self.assertEqual(request["params"]["host_mid"], "21")
         self.assertIn("w_rid", request["params"])
+
+    def test_dynamic_ignores_invalid_publication_timestamps(self):
+        for value in (True, 0, -1, "昨天", "0", "9" * 40, 1700000000.0):
+            with self.subTest(value=value):
+                item = post("101", "WORD", pub_ts=value)
+                self.assertIsNone(_parse_dynamic(item, "101", "20")["published_at"])
 
     async def test_check_login_returns_public_fields_only(self):
         secret = "fixture-only"

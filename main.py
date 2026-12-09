@@ -8,12 +8,13 @@ from pathlib import Path
 
 import aiohttp
 from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools
 
 from .collector import BiliClient, FeedError
-from .delivery import DEFAULTS, render, send
+from .delivery import render, send
 from .panel import Panel
-from .store import Store
+from .store import Store, matches_blocked_keyword
 
 PLUGIN_ID = "astrbot_plugin_bili_tongzhi"
 COOKIE_KEY = "bilibili_cookie"
@@ -80,6 +81,15 @@ class BiliTongzhi(Star):
         if self.session is not None:
             await self.session.close()
         self.store.close()
+
+    @filter.command("bili")
+    async def bili_help(self, event: AstrMessageEvent):
+        """查看哔哩通知台的使用入口。"""
+        yield event.plain_result(
+            "哔哩通知台\n"
+            "打开 AstrBot WebUI 左侧「扩展功能 → 哔哩控制台」，"
+            "即可管理直播和动态订阅、通知模板、屏蔽词和 B 站账号。"
+        )
 
     def account_status(self) -> dict:
         configured = bool(self.config.get(COOKIE_KEY))
@@ -304,13 +314,15 @@ class BiliTongzhi(Star):
             return
         kind, target = notice["kind"], notice["target"]
         result = {"status": "failed", "images": 0}
-        if target.split(":", 1)[0] in self.onebot_instances():
-            try:
-                template = self.store.templates(DEFAULTS)[kind]
-                rendered = render(kind, template, json.loads(notice["payload"]))
-                result = await send(self.context, self.session, target, rendered)
-            except Exception:
-                logger.exception(f"发送 {kind} 公告失败")
+        try:
+            event = json.loads(notice["payload"])
+            if kind == "dynamic" and matches_blocked_keyword(event, self.store.blocked_keywords()):
+                result = {"status": "blocked", "images": 0}
+            elif target.split(":", 1)[0] in self.onebot_instances():
+                template = self.store.delivery_template(kind)
+                result = await send(self.context, self.session, target, render(kind, template, event))
+        except Exception:
+            logger.exception(f"发送 {kind} 公告失败")
         self.store.finish(notice, result, time.time())
 
     async def _drain(self):
