@@ -1,23 +1,39 @@
-from __future__ import annotations
-
 import asyncio
 import inspect
 import json
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import aiohttp
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools
+from astrbot.core.star.filter.command import GreedyStr
 
 from .collector import BiliClient, FeedError
 from .delivery import render, send
+from .identity import normalize_group_target, normalize_uid
 from .panel import Panel
 from .store import Store, matches_blocked_keyword
 
 PLUGIN_ID = "astrbot_plugin_bili_tongzhi"
 COOKIE_KEY = "bilibili_cookie"
+_SUBSCRIBE_USAGE = "/哔哩通知 订阅 <UID 或空间链接> [直播|动态|全部]"
+_UNSUBSCRIBE_USAGE = "/哔哩通知 取消订阅 <UID 或空间链接>"
+_COMMAND_HELP = "\n".join((
+    "哔哩通知台",
+    _SUBSCRIBE_USAGE,
+    "/哔哩通知 列表",
+    _UNSUBSCRIBE_USAGE,
+    "默认订阅直播和动态。群主、群管理员或 AstrBot 管理员可添加和取消。",
+    "WebUI 管理入口　扩展功能 → 哔哩控制台",
+))
+_SUBSCRIPTION_MODES = {
+    "直播": (True, False),
+    "动态": (False, True),
+    "全部": (True, True),
+}
 
 
 def _cookie_header(value) -> str:
@@ -82,14 +98,91 @@ class BiliTongzhi(Star):
             await self.session.close()
         self.store.close()
 
-    @filter.command("bili")
-    async def bili_help(self, event: AstrMessageEvent):
-        """查看哔哩通知台的使用入口。"""
-        yield event.plain_result(
-            "哔哩通知台\n"
-            "打开 AstrBot WebUI 左侧「扩展功能 → 哔哩控制台」，"
-            "即可管理直播和动态订阅、通知模板、屏蔽词和 B 站账号。"
-        )
+    @filter.command("哔哩通知", alias={"bili"})
+    async def bili_command(self, event: AstrMessageEvent, arguments: GreedyStr):
+        """添加、查看或取消当前 QQ 群的 B 站订阅。"""
+        try:
+            reply = await self._chat_subscription(event, arguments)
+        except ValueError as exc:
+            reply = str(exc)
+        yield event.plain_result(reply)
+
+    async def _chat_subscription(self, event: AstrMessageEvent, arguments: str) -> str:
+        parts = arguments.split(maxsplit=1)
+        action = parts[0] if parts else "帮助"
+        value = parts[1] if len(parts) == 2 else ""
+        if action in ("帮助", "help"):
+            return _COMMAND_HELP
+        if action not in ("订阅", "添加", "列表", "订阅列表", "取消订阅", "取消", "退订"):
+            return f"未知的哔哩通知指令。\n{_COMMAND_HELP}"
+
+        group = event.get_group_id()
+        if event.get_platform_name() != "aiocqhttp" or not group:
+            raise ValueError("请在接入 aiocqhttp 的 QQ 群中使用订阅指令。")
+        target = normalize_group_target(f"{event.get_platform_id()}:GroupMessage:{group}")
+        if action in ("列表", "订阅列表"):
+            if value:
+                return "查看本群订阅请发送 /哔哩通知 列表。"
+            return self._chat_subscription_list(target)
+
+        if not self._can_manage_group_subscriptions(event):
+            raise ValueError("仅本群群主、群管理员或 AstrBot 管理员可以添加和取消订阅。")
+        adding = action in ("订阅", "添加")
+        usage = _SUBSCRIBE_USAGE if adding else _UNSUBSCRIBE_USAGE
+        mode = "全部"
+        if adding:
+            candidate, separator, suffix = value.rpartition(" ")
+            if separator and suffix in _SUBSCRIPTION_MODES:
+                value, mode = candidate, suffix
+        try:
+            uid = normalize_uid(value)
+        except ValueError as exc:
+            raise ValueError(f"{exc}\n用法　{usage}") from None
+
+        if not adding:
+            if not self.store.has_subscription(uid, target):
+                return f"本群还未订阅 UID {uid}。"
+            await self.update_subscription(uid, target, None)
+            return f"已取消本群订阅 UID {uid}。"
+
+        await self.update_subscription(uid, target, _SUBSCRIPTION_MODES[mode], new=True)
+        row = next((row for row in self.store.subscriptions(target) if row["uid"] == uid), None)
+        if row is None:
+            return f"UID {uid} 的本群订阅已被移除。"
+        name = f'{row["name"]}（UID {uid}）' if row["name"] else f"UID {uid}"
+        scope = "直播和动态" if mode == "全部" else mode
+        return f"已在本群订阅 {name}，接收{scope}通知。"
+
+    @staticmethod
+    def _can_manage_group_subscriptions(event: AstrMessageEvent) -> bool:
+        if event.is_admin():
+            return True
+        raw = event.message_obj.raw_message
+        sender = raw.get("sender") if isinstance(raw, Mapping) else None
+        return isinstance(sender, Mapping) and sender.get("role") in ("owner", "admin")
+
+    def _chat_subscription_list(self, target: str) -> str:
+        rows = self.store.subscriptions(target)
+        if not rows:
+            return f"本群暂无订阅。\n添加方法　{_SUBSCRIBE_USAGE}"
+        lines = [f"本群订阅（{len(rows)} 条）"]
+        for row in rows[:20]:
+            name = f'{row["name"]}（UID {row["uid"]}）' if row["name"] else f'UID {row["uid"]}'
+            scope = "、".join(kind for kind, key in (("直播", "live"), ("动态", "dynamic")) if row[key])
+            lines.append(f'{name} · {scope or "通知已关闭"}')
+        if len(rows) > 20:
+            lines.append("显示前 20 条，完整列表请在哔哩控制台查看。")
+        return "\n".join(lines)
+
+    async def update_subscription(self, uid: str, target: str, settings: tuple[bool, bool] | None,
+                                  *, new: bool = False):
+        if new and self.store.has_subscription(uid, target):
+            raise ValueError("这个 UP 主已订阅到该群，请在原订阅中编辑。")
+        self.store.set_subscription(uid, target, settings)
+        self.wake["live"].set()
+        self.wake["dynamic"].set()
+        if settings is not None:
+            await self.ensure_profile(uid)
 
     def account_status(self) -> dict:
         configured = bool(self.config.get(COOKIE_KEY))

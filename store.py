@@ -68,11 +68,12 @@ class Store:
     def close(self):
         self.db.close()
 
-    def subscriptions(self) -> list[dict]:
+    def subscriptions(self, target: str | None = None) -> list[dict]:
         rows = self.db.execute("""
             SELECT subscription.*, creator.name, creator.avatar FROM subscription
-            LEFT JOIN creator USING (uid) ORDER BY length(subscription.uid), subscription.uid, target
-        """)
+            LEFT JOIN creator USING (uid) WHERE (? IS NULL OR subscription.target = ?)
+            ORDER BY length(subscription.uid), subscription.uid, target
+        """, (target, target))
         return [dict(uid=row["uid"], target=row["target"], live=bool(row["live"] or row["end"]),
                      dynamic=bool(row["dynamic"]),
                      name=row["name"] or "", avatar=row["avatar"] or "") for row in rows]

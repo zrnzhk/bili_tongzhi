@@ -9,22 +9,7 @@ except ImportError:
         return jsonify(data), status_code
 
 from .delivery import DEFAULTS, VARIABLES, render, sample, send, validate_template
-from .identity import normalize_uid
-
-
-def _numeric_id(value, maximum: int) -> bool:
-    return (isinstance(value, str) and 0 < len(value) <= maximum
-            and value.isascii() and value.isdecimal() and value[0] != "0")
-
-
-def _group_key(value) -> str:
-    if not isinstance(value, str):
-        raise ValueError("请选择一个 QQ 群。")
-    parts = value.strip().split(":")
-    if (len(parts) != 3 or not parts[0] or len(parts[0]) > 128 or parts[0] != parts[0].strip()
-            or parts[1] != "GroupMessage" or not _numeric_id(parts[2], 20)):
-        raise ValueError("群地址格式应为 实例ID:GroupMessage:群号。")
-    return ":".join(parts)
+from .identity import normalize_group_target, normalize_uid
 
 
 class Panel:
@@ -86,10 +71,10 @@ class Panel:
 
     async def subscriptions(self, payload: dict):
         uid = normalize_uid(payload.get("uid"))
-        target = _group_key(payload.get("target"))
+        target = normalize_group_target(payload.get("target"))
         action = payload.get("action")
         if action == "remove":
-            self.store.set_subscription(uid, target, None)
+            await self.plugin.update_subscription(uid, target, None)
         elif action == "save":
             if (target.split(":", 1)[0] not in self.plugin.onebot_instances()
                     and not any(row["target"] == target for row in self.store.subscriptions())):
@@ -97,15 +82,10 @@ class Panel:
             live, end, dynamic = payload.get("live"), payload.get("end", False), payload.get("dynamic")
             if any(type(value) is not bool for value in (live, end, dynamic)):
                 raise ValueError("请选择直播和动态开关。")
-            if payload.get("new") is True and self.store.has_subscription(uid, target):
-                raise ValueError("这个 UP 主已订阅到该群，请在原订阅中编辑。")
-            self.store.set_subscription(uid, target, (live or end, dynamic))
+            await self.plugin.update_subscription(uid, target, (live or end, dynamic),
+                                                  new=payload.get("new") is True)
         else:
             raise ValueError("未知的订阅操作。")
-        self.plugin.wake["live"].set()
-        self.plugin.wake["dynamic"].set()
-        if action == "save":
-            await self.plugin.ensure_profile(uid)
         return {"subscriptions": self.store.subscriptions()}
 
     async def account(self, payload: dict):
@@ -151,7 +131,7 @@ class Panel:
         return render(kind, template, sample(kind))
 
     async def test(self, payload: dict):
-        target = _group_key(payload.get("target"))
+        target = normalize_group_target(payload.get("target"))
         if target not in {row["target"] for row in self.plugin.groups()}:
             raise ValueError("请选择面板里已识别的 aiocqhttp 群。")
         rendered = await self.preview(payload)

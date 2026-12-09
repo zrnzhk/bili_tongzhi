@@ -2,7 +2,7 @@ name: astrbot_plugin_bili_tongzhi
 display_name: 哔哩通知台
 desc: 在 AstrBot 管理 B 站直播与空间动态订阅，通过 aiocqhttp 发送 QQ 群图文公告。
 short_desc: 直播提醒、动态订阅和可编辑图文模板
-version: 1.2.0
+version: 1.2.1
 author: zrnzhk
 repo: https://github.com/zrnzhk/bili_tongzhi
 astrbot_version: ">=4.24.1"

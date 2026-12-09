@@ -152,7 +152,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.request = SimpleNamespace(json=AsyncMock())
         modules = {name: ModuleType(name) for name in (
             "astrbot", "astrbot.api", "astrbot.api.star", "astrbot.api.web", "astrbot.api.event",
-            "astrbot.api.message_components",
+            "astrbot.api.message_components", "astrbot.core.star.filter.command",
         )}
         modules["astrbot.api"].AstrBotConfig = dict
         modules["astrbot.api"].logger = logging.getLogger(__name__)
@@ -164,16 +164,21 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         modules["astrbot.api.event"].MessageChain = object
         self.commands = {}
 
-        def command(name):
+        def command(name, alias=None):
             def register(handler):
                 self.commands[name] = handler
+                self.commands.update(dict.fromkeys(alias or (), handler))
                 return handler
             return register
+
+        class GreedyStr(str):
+            pass
 
         modules["astrbot.api.event"].AstrMessageEvent = object
         modules["astrbot.api.event"].filter = SimpleNamespace(command=command)
         modules["astrbot.api.message_components"].Image = object
         modules["astrbot.api.message_components"].Plain = object
+        modules["astrbot.core.star.filter.command"].GreedyStr = GreedyStr
         patches = patch.dict(sys.modules, modules)
         patches.start()
         self.addCleanup(patches.stop)
@@ -198,6 +203,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def call(self, name, payload=None):
         self.request.json.return_value = payload
         return await self.routes[f"/{self.main.PLUGIN_ID}/{name}"]()
+
+    async def chat(self, arguments, *, command="哔哩通知", role="owner", admin=False,
+                   group_id="123", platform_id="first", platform="aiocqhttp"):
+        event = SimpleNamespace(
+            get_platform_name=lambda: platform,
+            get_platform_id=lambda: platform_id,
+            get_group_id=lambda: group_id,
+            is_admin=lambda: admin,
+            plain_result=lambda text: text,
+            message_obj=SimpleNamespace(raw_message={"sender": {"role": role}}),
+        )
+        replies = [value async for value in self.commands[command](self.plugin, event, arguments)]
+        self.assertEqual(len(replies), 1)
+        return replies[0]
 
     async def test_routes_save_preview_and_trial_use_selected_group(self):
         groups, code = await self.call("groups/refresh", {})
@@ -227,9 +246,76 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["data"]["templates"]["dynamic"], draft)
 
     async def test_default_bili_command_points_to_console(self):
-        event = SimpleNamespace(plain_result=lambda text: text)
-        reply = [value async for value in self.commands["bili"](self.plugin, event)]
-        self.assertIn("扩展功能 → 哔哩控制台", reply[0])
+        self.assertIs(self.commands["哔哩通知"], self.commands["bili"])
+        help_text = await self.chat("", command="bili", role="member")
+        self.assertEqual(help_text, await self.chat("帮助", role="member"))
+        self.assertIn("扩展功能 → 哔哩控制台", help_text)
+        for action in ("订阅", "列表", "取消订阅"):
+            self.assertIn(f"/哔哩通知 {action}", help_text)
+
+    async def test_chat_adds_long_uid_with_both_modes_and_updates_dashboard(self):
+        uid = "9007199254740993123"
+        self.plugin.session = SimpleNamespace(closed=False, close=AsyncMock())
+        profile = AsyncMock(return_value={"uid": uid, "name": "群订阅测试 UP 主", "avatar": ""})
+        self.plugin.collector = SimpleNamespace(profile=profile)
+
+        reply = await self.chat(f"订阅 UID： {uid}", command="bili")
+        self.assertIn("已在本群订阅", reply)
+        self.assertIn(uid, reply)
+        self.assertIn("群订阅测试 UP 主", reply)
+        profile.assert_awaited_once_with(uid)
+        self.assertTrue(self.plugin.wake["live"].is_set())
+        self.assertTrue(self.plugin.wake["dynamic"].is_set())
+
+        reply = await self.chat(f"添加 https://space.bilibili.com/{uid} 动态")
+        self.assertIn("这个 UP 主已订阅到该群", reply)
+        dashboard, code = await self.call("dashboard")
+        self.assertEqual(code, 200)
+        self.assertEqual(dashboard["data"]["subscriptions"], [{
+            "uid": uid, "target": TARGET, "live": True, "dynamic": True,
+            "name": "群订阅测试 UP 主", "avatar": "",
+        }])
+
+    async def test_chat_lists_and_removes_only_subscriptions_for_current_group_and_adapter(self):
+        self.plugin.store.set_subscription("42", OTHER, (True, True))
+        self.plugin.store.set_subscription("424242", OTHER, (True, False))
+        self.plugin.store.set_subscription("434343", "first:GroupMessage:888", (True, False))
+        reply = await self.chat("添加 https://space.bilibili.com/42/dynamic 动态", role="admin")
+        self.assertIn("已在本群订阅", reply)
+        row = next(row for row in self.plugin.store.subscriptions() if row["target"] == TARGET)
+        self.assertEqual((row["live"], row["dynamic"]), (False, True))
+
+        listing = await self.chat("订阅列表", role="member")
+        self.assertIn("42", listing)
+        self.assertNotIn("424242", listing)
+        self.assertNotIn("434343", listing)
+
+        for stream in ("live", "dynamic"):
+            self.plugin.wake[stream].clear()
+        self.assertIn("已取消本群订阅", await self.chat("取消订阅 42", role="admin"))
+        self.assertFalse(self.plugin.store.has_subscription("42", TARGET))
+        self.assertTrue(self.plugin.store.has_subscription("42", OTHER))
+        self.assertTrue(self.plugin.wake["live"].is_set())
+        self.assertTrue(self.plugin.wake["dynamic"].is_set())
+
+    async def test_chat_mutations_require_group_or_astrbot_admin(self):
+        self.plugin.store.set_subscription("42", TARGET, (True, True))
+        self.assertIn("管理员", await self.chat("订阅 43", role="member"))
+        self.assertIn("管理员", await self.chat("取消订阅 42", role="member"))
+        self.assertIn("群", await self.chat("订阅 43", admin=True, group_id=""))
+        self.assertIn("群", await self.chat("订阅 43", platform="qq_official", platform_id="other"))
+        self.assertFalse(self.plugin.store.has_subscription("43", TARGET))
+        self.assertTrue(self.plugin.store.has_subscription("42", TARGET))
+        self.assertIn("已取消本群订阅", await self.chat("取消 42", role="member", admin=True))
+        self.assertFalse(self.plugin.store.has_subscription("42", TARGET))
+
+    async def test_chat_replies_with_usage_for_missing_or_invalid_uid(self):
+        for arguments in ("订阅", "订阅 0", "订阅 https://example.com/42", "取消订阅"):
+            with self.subTest(arguments=arguments):
+                self.assertIn("UID", await self.chat(arguments))
+        self.assertEqual(self.plugin.store.subscriptions(), [])
+        self.assertFalse(self.plugin.wake["live"].is_set())
+        self.assertFalse(self.plugin.wake["dynamic"].is_set())
 
     async def test_dynamic_keyword_rules_skip_new_and_previously_queued_posts(self):
         self.plugin.store.set_subscription("42", TARGET, (False, True))

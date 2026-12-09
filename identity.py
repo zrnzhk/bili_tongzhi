@@ -1,4 +1,4 @@
-"""Read a UP 主 UID from a plain identifier or Bilibili space address."""
+"""Normalize Bilibili user IDs and QQ group delivery addresses."""
 
 import re
 from urllib.parse import urlsplit
@@ -40,3 +40,16 @@ def normalize_uid(value: object) -> str:
     if len(uid) > _MAX_UID_DIGITS:
         raise ValueError(f"UP 主 UID 最多支持 {_MAX_UID_DIGITS} 位数字。")
     return uid
+
+
+def normalize_group_target(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("请选择一个 QQ 群。")
+    parts = value.strip().split(":")
+    if len(parts) == 3:
+        instance, message_type, group = parts
+        if (instance and len(instance) <= 128 and instance == instance.strip()
+                and message_type == "GroupMessage" and 0 < len(group) <= 20
+                and group.isascii() and group.isdecimal() and group[0] != "0"):
+            return ":".join(parts)
+    raise ValueError("群地址格式应为 实例ID:GroupMessage:群号。")
