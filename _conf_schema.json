@@ -1,0 +1,20 @@
+{
+  "bilibili_cookie": {
+    "description": "B 站动态接口 Cookie",
+    "type": "string",
+    "default": "",
+    "hint": "仅供插件访问 B 站动态接口。留空时使用匿名请求。修改后重载插件。"
+  },
+  "live_interval": {
+    "description": "直播检查间隔（秒）",
+    "type": "int",
+    "default": 60,
+    "hint": "范围 30–900 秒。修改后重载插件。"
+  },
+  "dynamic_interval": {
+    "description": "动态检查间隔（秒）",
+    "type": "int",
+    "default": 120,
+    "hint": "范围 30–900 秒。修改后重载插件。"
+  }
+}

@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>B 站通知</title>
+    <link rel="stylesheet" href="./style.css">
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <main class="dashboard">
+      <header class="masthead">
+        <div class="masthead-title">
+          <div class="signal-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+          <div>
+            <h1>B 站通知</h1>
+            <p>管理 UP 主的直播和动态通知，按 QQ 群设置接收范围。</p>
+          </div>
+        </div>
+        <button id="reload-dashboard" class="button secondary" type="button" disabled>刷新面板</button>
+      </header>
+
+      <div id="page-state" class="page-state">
+        <p id="page-message" role="status">正在载入通知面板…</p>
+        <button id="retry-dashboard" class="button secondary" type="button" hidden>重新载入</button>
+      </div>
+
+      <div id="workspace" hidden>
+        <nav class="navigation" aria-label="面板导航">
+          <a href="#subscriptions">订阅</a>
+          <a href="#templates">模板</a>
+          <a href="#recent-deliveries">投递记录</a>
+        </nav>
+
+        <section class="signals" aria-label="监控状态">
+          <article class="signal-card">
+            <div class="signal-heading"><h2>直播监控</h2><span id="live-state" class="badge"></span></div>
+            <p id="live-checked" class="muted"></p>
+            <p id="live-error" class="signal-error" hidden></p>
+          </article>
+          <article class="signal-card">
+            <div class="signal-heading"><h2>动态监控</h2><span id="dynamic-state" class="badge"></span></div>
+            <p id="dynamic-checked" class="muted"></p>
+            <p id="dynamic-error" class="signal-error" hidden></p>
+          </article>
+          <article class="signal-card queue">
+            <div class="signal-heading"><h2>待处理投递</h2></div>
+            <p><strong id="pending-count">—</strong><span> 条</span></p>
+          </article>
+        </section>
+
+        <div class="columns">
+          <div class="configuration">
+            <section id="subscriptions" class="panel" aria-labelledby="subscription-title">
+              <header class="panel-header">
+                <div>
+                  <h2 id="subscription-title">群订阅</h2>
+                  <p id="subscription-summary" class="muted"></p>
+                </div>
+                <div class="actions">
+                  <button id="refresh-groups" class="button secondary" type="button">刷新 QQ 群</button>
+                  <button id="add-subscription" class="button primary" type="button"><span aria-hidden="true">+</span> 新增订阅</button>
+                </div>
+              </header>
+              <p id="group-message" class="feedback" role="status" hidden></p>
+              <div id="subscription-empty" class="empty" hidden>
+                <span class="empty-icon" aria-hidden="true">+</span>
+                <strong>还没有群订阅</strong>
+                <p>新增一条订阅，选定 UP 主、接收群和通知类型。</p>
+              </div>
+              <ul id="subscription-list" class="subscription-list" aria-label="订阅列表"></ul>
+            </section>
+
+            <section id="templates" class="panel" aria-labelledby="template-title">
+              <header class="panel-header">
+                <div>
+                  <h2 id="template-title">通知模板</h2>
+                  <p class="muted">分别编辑开播、下播和动态通知。</p>
+                </div>
+              </header>
+              <fieldset id="template-kinds" class="segments">
+                <legend class="visually-hidden">模板类型</legend>
+                <label><input type="radio" name="kind" value="live" checked><span>开播</span></label>
+                <label><input type="radio" name="kind" value="end"><span>下播</span></label>
+                <label><input type="radio" name="kind" value="dynamic"><span>动态</span></label>
+              </fieldset>
+              <form id="template-form" class="template-form">
+                <fieldset id="template-controls" class="form-controls">
+                  <legend class="visually-hidden">模板设置</legend>
+                  <div class="field">
+                    <div class="label-row">
+                      <label for="template-text">消息内容</label>
+                      <button id="restore-template" class="text-button" type="button">填入默认模板</button>
+                    </div>
+                    <textarea id="template-text" rows="5" maxlength="3000" aria-describedby="variable-help" spellcheck="false"></textarea>
+                    <p id="variable-help" class="muted">点击变量可插入当前光标位置。</p>
+                    <div id="template-variables" class="variables" aria-label="可用变量"></div>
+                  </div>
+                  <div class="image-controls">
+                    <label class="check-label"><input id="template-images" type="checkbox">发送图片</label>
+                    <label for="image-position">图片位置</label>
+                    <select id="image-position">
+                      <option value="before">文字之前</option>
+                      <option value="after">文字之后</option>
+                    </select>
+                  </div>
+                  <div class="form-actions">
+                    <span id="draft-state" class="muted" role="status"></span>
+                    <div class="actions">
+                      <button id="preview-template" class="button secondary" type="button">生成预览</button>
+                      <button id="open-trial" class="button secondary" type="button">群内试发</button>
+                      <button class="button primary" type="submit">保存模板</button>
+                    </div>
+                  </div>
+                </fieldset>
+                <p id="template-message" class="feedback" role="status" hidden></p>
+                <section id="template-preview" class="preview" aria-labelledby="preview-title" hidden>
+                  <div class="label-row">
+                    <h3 id="preview-title">通知预览</h3>
+                    <span id="preview-count" class="muted"></span>
+                  </div>
+                  <div id="preview-content" class="preview-content"></div>
+                </section>
+              </form>
+            </section>
+          </div>
+
+          <section id="recent-deliveries" class="panel activity" aria-labelledby="activity-title">
+            <header class="panel-header">
+              <div>
+                <h2 id="activity-title">最近投递</h2>
+                <p class="muted">查看自动通知和试发结果。</p>
+              </div>
+            </header>
+            <div id="delivery-empty" class="empty" hidden>
+              <span class="empty-icon" aria-hidden="true">‧‧‧</span>
+              <strong>暂无投递记录</strong>
+              <p>投递后会在这里显示结果。</p>
+            </div>
+            <ol id="delivery-list" class="delivery-list" aria-label="最近投递记录"></ol>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <dialog id="subscription-dialog" aria-labelledby="subscription-dialog-title">
+      <form id="subscription-form" class="dialog-body">
+        <h2 id="subscription-dialog-title">新增订阅</h2>
+        <fieldset id="subscription-controls" class="form-controls">
+          <legend class="visually-hidden">订阅设置</legend>
+          <div class="field">
+            <label for="subscription-uid">UP 主 UID</label>
+            <input id="subscription-uid" name="uid" inputmode="numeric" pattern="[1-9][0-9]*" placeholder="例如 12345678" required>
+          </div>
+          <div id="subscription-target-fields" class="field">
+            <label for="subscription-group">接收群</label>
+            <select id="subscription-group" required></select>
+            <div id="subscription-manual-field" class="field" hidden>
+              <label for="subscription-manual">群会话标识</label>
+              <input id="subscription-manual" aria-describedby="subscription-target-hint" autocomplete="off">
+              <p id="subscription-target-hint" class="muted target-hint"></p>
+            </div>
+          </div>
+          <div id="subscription-current-field" class="field" hidden>
+            <label for="subscription-current-group">接收群</label>
+            <input id="subscription-current-group" readonly>
+          </div>
+          <fieldset class="subscription-types">
+            <legend>通知类型</legend>
+            <div class="actions">
+              <label class="check-label"><input type="checkbox" name="live" checked>开播</label>
+              <label class="check-label"><input type="checkbox" name="end" checked>下播</label>
+              <label class="check-label"><input type="checkbox" name="dynamic" checked>动态</label>
+            </div>
+          </fieldset>
+          <div id="remove-confirmation" class="feedback" data-tone="error" hidden>
+            <p>删除后，此群将停止接收该 UP 主的通知。</p>
+            <button id="confirm-remove" class="button danger" type="button">确认删除</button>
+          </div>
+          <div class="form-actions">
+            <button id="ask-remove" class="text-button danger-text" type="button" hidden>删除订阅</button>
+            <div class="actions">
+              <button class="button secondary" type="button" data-close>取消</button>
+              <button class="button primary" type="submit">保存订阅</button>
+            </div>
+          </div>
+        </fieldset>
+        <p id="subscription-message" class="feedback" role="status" hidden></p>
+      </form>
+    </dialog>
+
+    <dialog id="trial-dialog" aria-labelledby="trial-dialog-title">
+      <form id="trial-form" class="dialog-body">
+        <h2 id="trial-dialog-title">群内试发</h2>
+        <p id="trial-description" class="muted"></p>
+        <fieldset id="trial-controls" class="form-controls">
+          <legend class="visually-hidden">试发设置</legend>
+          <div class="field">
+            <label for="trial-group">接收群</label>
+            <select id="trial-group" required></select>
+            <div id="trial-manual-field" class="field" hidden>
+              <label for="trial-manual">群会话标识</label>
+              <input id="trial-manual" aria-describedby="trial-target-hint" autocomplete="off">
+              <p id="trial-target-hint" class="muted target-hint"></p>
+            </div>
+          </div>
+          <div class="form-actions">
+            <div class="actions">
+              <button class="button secondary" type="button" data-close>取消</button>
+              <button class="button primary" type="submit">发送到该群</button>
+            </div>
+          </div>
+        </fieldset>
+        <p id="trial-message" class="feedback" role="status" hidden></p>
+      </form>
+    </dialog>
+  </body>
+</html>

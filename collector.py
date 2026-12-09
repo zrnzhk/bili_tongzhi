@@ -1,0 +1,284 @@
+"""Read Bilibili live status and the public space feed."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import time
+from urllib.parse import quote, urlencode
+
+import aiohttp
+
+
+_API = "https://api.bilibili.com"
+_LIVE_API = "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids"
+_WEB_HEADERS = {
+    "Accept": "application/json",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+}
+_TIMEOUT = aiohttp.ClientTimeout(total=15)
+_LIVE_BATCH_SIZE = 50
+_WBI_KEY_TTL = 6 * 60 * 60
+# The WBI protocol takes the first 32 positions of its published permutation.
+_WBI_POSITIONS = (
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+)
+_WBI_EXCLUDED = str.maketrans("", "", "!'()*")
+
+
+class FeedError(Exception):
+    def __init__(self, message: str, *, status: int = 0, code: int = 0):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.rate_limited = status in (412, 429) or code in (-352, -412, -509, 429)
+
+
+def _object(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _string(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _numeric_id(value) -> str:
+    if type(value) is int:
+        value = str(value)
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return value.lstrip("0")
+    return ""
+
+
+def _image_url(value) -> str:
+    value = _string(value)
+    if value.startswith("//"):
+        value = "https:" + value
+    if value.startswith(("https://", "http://")):
+        return value
+    return ""
+
+
+def _image_list(values: list) -> list[str]:
+    return list(dict.fromkeys(url for value in values if (url := _image_url(value))))
+
+
+def _sign_wbi(params: dict[str, str], key: str, timestamp: int) -> dict[str, str]:
+    with_timestamp = {**params, "wts": str(timestamp)}
+    query = {
+        field: with_timestamp[field].translate(_WBI_EXCLUDED)
+        for field in sorted(with_timestamp)
+    }
+    # MD5 here is the API protocol's request signature format.
+    signature_input = urlencode(query, quote_via=quote) + key
+    query["w_rid"] = hashlib.md5(signature_input.encode(), usedforsecurity=False).hexdigest()
+    return query
+
+
+def _wbi_key(data: dict) -> str:
+    images = _object(data.get("wbi_img"))
+    parts = []
+    for field in ("img_url", "sub_url"):
+        path = _string(images.get(field)).split("?", 1)[0]
+        part = path.rsplit("/", 1)[-1].split(".", 1)[0]
+        if len(part) != 32:
+            raise FeedError("B 站 WBI 签名密钥缺失或无效")
+        parts.append(part)
+    combined = "".join(parts)
+    return "".join(combined[index] for index in _WBI_POSITIONS)
+
+
+def _dynamic_content(item: dict) -> tuple[dict, str, str, list[str]]:
+    modules = _object(item.get("modules"))
+    author = _object(modules.get("module_author"))
+    dynamic = _object(modules.get("module_dynamic"))
+    major = _object(dynamic.get("major"))
+    major_type = _string(major.get("type")).removeprefix("MAJOR_TYPE_").lower()
+    card = _object(major.get(major_type))
+    title = _string(card.get("title"))
+    text = (
+        _string(_object(dynamic.get("desc")).get("text"))
+        or _string(_object(card.get("summary")).get("text"))
+        or _string(card.get("desc"))
+    )
+    images = [card.get("cover")]
+    for field, key in (("pics", "url"), ("items", "src")):
+        entries = card.get(field)
+        if isinstance(entries, list):
+            images.extend(_object(entry).get(key) for entry in entries)
+    covers = card.get("covers")
+    if isinstance(covers, list):
+        images.extend(covers)
+    return author, title, text, _image_list(images)
+
+
+def _parse_dynamic(item: dict, dynamic_id: str, uid: str) -> dict:
+    author, title, text, images = _dynamic_content(item)
+    forwarded = item.get("type") == "DYNAMIC_TYPE_FORWARD"
+    original = _object(item.get("orig"))
+    if forwarded and original:
+        source_author, source_title, source_text, source_images = _dynamic_content(original)
+        source = "\n".join(value for value in (source_title, source_text) if value)
+        if source:
+            name = _string(source_author.get("name"))
+            quote = f"原动态｜{name}：{source}" if name else f"原动态｜{source}"
+            text = f"{text}\n\n{quote}" if text else quote
+        images = _image_list(images + source_images)
+    return {
+        "id": dynamic_id,
+        "name": _string(author.get("name")) or uid,
+        "title": title,
+        "text": text,
+        "action": _string(author.get("pub_action")) or (
+            "转发了动态" if forwarded else "发布了动态"
+        ),
+        "url": f"https://t.bilibili.com/{dynamic_id}",
+        "images": images,
+    }
+
+
+class BiliClient:
+    def __init__(self, session: aiohttp.ClientSession, cookie: str = ""):
+        self._session = session
+        self._cookie = (cookie or "").strip()
+        self._guest_cookie = ""
+        self._key = ""
+        self._key_expires = 0.0
+        self._bootstrap_lock = asyncio.Lock()
+
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        operation: str,
+        *,
+        referer: str,
+        cookie: str = "",
+        params: dict | None = None,
+        body: dict | None = None,
+        accepted_codes: tuple[int, ...] = (0,),
+    ) -> dict:
+        headers = {**_WEB_HEADERS, "Referer": referer}
+        if cookie:
+            headers["Cookie"] = cookie
+        try:
+            async with self._session.request(
+                method, url, headers=headers, params=params, json=body,
+                timeout=_TIMEOUT, allow_redirects=False, raise_for_status=False,
+            ) as response:
+                if response.status != 200:
+                    raise FeedError(
+                        f"{operation}失败（HTTP {response.status}）", status=response.status,
+                    )
+                payload = await response.json(content_type=None)
+        except ValueError:
+            raise FeedError(f"{operation}返回无效响应") from None
+        except (aiohttp.ClientError, TimeoutError) as error:
+            raise FeedError(f"{operation}请求失败（{type(error).__name__}）") from None
+
+        payload = _object(payload)
+        code = payload.get("code")
+        if type(code) is not int:
+            raise FeedError(f"{operation}响应缺少 B 站状态码")
+        if code not in accepted_codes:
+            raise FeedError(f"{operation}失败（B 站状态码 {code}）", code=code)
+        data = payload.get("data")
+        # A successful live lookup can return [] when none of the UIDs have rooms.
+        if url == _LIVE_API and data == []:
+            return {}
+        if not isinstance(data, dict):
+            raise FeedError(f"{operation}响应缺少有效数据")
+        return data
+
+    async def _dynamic_auth(self) -> tuple[str, str]:
+        async with self._bootstrap_lock:
+            cookie = self._cookie
+            names = {part.partition("=")[0].strip() for part in cookie.split(";")}
+            if not names.intersection({"SESSDATA", "buvid3"}):
+                if not self._guest_cookie:
+                    data = await self._request(
+                        "GET", f"{_API}/x/frontend/finger/spi", "获取 B 站游客标识",
+                        referer="https://www.bilibili.com/",
+                    )
+                    device_id = _string(data.get("b_3"))
+                    if not device_id or any(char in device_id for char in "\r\n;"):
+                        raise FeedError("B 站游客标识缺失或无效")
+                    self._guest_cookie = f"buvid3={device_id}"
+                cookie = "; ".join(part for part in (cookie, self._guest_cookie) if part)
+
+            if time.monotonic() >= self._key_expires:
+                data = await self._request(
+                    "GET", f"{_API}/x/web-interface/nav", "获取 B 站 WBI 签名密钥",
+                    referer="https://www.bilibili.com/", cookie=cookie,
+                    accepted_codes=(0, -101),
+                )
+                self._key = _wbi_key(data)
+                self._key_expires = time.monotonic() + _WBI_KEY_TTL
+            return cookie, self._key
+
+    async def live_states(self, uids: list[str]) -> dict[str, dict]:
+        requested = list(dict.fromkeys(_numeric_id(uid) for uid in uids))
+        if "" in requested:
+            raise FeedError("查询 B 站直播需要有效的数字 UID")
+        states = {}
+        for start in range(0, len(requested), _LIVE_BATCH_SIZE):
+            batch = requested[start:start + _LIVE_BATCH_SIZE]
+            data = await self._request(
+                "POST", _LIVE_API, "查询 B 站直播状态",
+                referer="https://live.bilibili.com/",
+                body={"uids": [int(uid) for uid in batch]},
+            )
+            for uid in batch:
+                if uid not in data:
+                    continue
+                room = _object(data[uid])
+                status = room.get("live_status")
+                if type(status) is not int or status not in (0, 1, 2):
+                    raise FeedError(f"B 站直播 UID {uid} 返回无效状态")
+                room_id = _numeric_id(room.get("room_id"))
+                cover = _image_url(room.get("cover_from_user")) or _image_url(room.get("keyframe"))
+                states[uid] = {
+                    "active": status == 1,
+                    "name": _string(room.get("uname")) or uid,
+                    "title": _string(room.get("title")),
+                    "url": f"https://live.bilibili.com/{room_id}" if room_id else "",
+                    "images": [cover] if cover else [],
+                }
+        return states
+
+    async def dynamics(self, uid: str) -> list[dict]:
+        uid = _numeric_id(uid)
+        if not uid:
+            raise FeedError("查询 B 站动态需要有效的数字 UID")
+        cookie, key = await self._dynamic_auth()
+        params = _sign_wbi(
+            {"host_mid": uid, "platform": "web", "features": "itemOpusStyle"},
+            key, int(time.time()),
+        )
+        try:
+            data = await self._request(
+                "GET", f"{_API}/x/polymer/web-dynamic/v1/feed/space", f"查询 B 站动态 UID {uid}",
+                referer=f"https://space.bilibili.com/{uid}/dynamic", cookie=cookie, params=params,
+            )
+        except FeedError as error:
+            if error.code == -403 and self._key == key:
+                self._key_expires = 0
+            raise
+
+        items = data.get("items")
+        if not isinstance(items, list):
+            raise FeedError(f"B 站动态 UID {uid} 响应缺少有效动态列表")
+        posts = []
+        for value in items:
+            item = _object(value)
+            if item.get("type") == "DYNAMIC_TYPE_NONE":
+                continue
+            dynamic_id = _numeric_id(item.get("id_str"))
+            if not dynamic_id:
+                raise FeedError(f"B 站动态 UID {uid} 响应缺少有效动态 ID")
+            posts.append(_parse_dynamic(item, dynamic_id, uid))
+        return posts
