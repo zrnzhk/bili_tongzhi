@@ -27,11 +27,26 @@ class Plain:
 
 @dataclass
 class Image:
-    data: bytes
+    data: bytes | str
 
     @staticmethod
     def fromBytes(data):
         return Image(data)
+
+    @staticmethod
+    def fromURL(url):
+        return Image(url)
+
+
+def _mock_response(response):
+    request = MagicMock()
+    request.__aenter__ = AsyncMock(return_value=response)
+    request.__aexit__ = AsyncMock(return_value=False)
+    return request
+
+
+async def _iter_bytes(data: bytes):
+    yield data
 
 
 class DeliveryTests(unittest.IsolatedAsyncioTestCase):
@@ -48,6 +63,9 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.sdk.start()
         self.addCleanup(self.sdk.stop)
+        retry_patch = patch.object(delivery, "_RETRY_DELAY", 0)
+        retry_patch.start()
+        self.addCleanup(retry_patch.stop)
 
     async def test_sample_images_preserve_order_before_and_after_text(self):
         event = delivery.sample("dynamic")
@@ -68,9 +86,54 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         event = {"name": "示例主播", "images": ["https://i0.hdslb.com/bfs/live/cover.jpg"]}
         rendered = delivery.render("live", None, event)
         result = await delivery.send(self.context, self.session, self.target, rendered)
-        self.assertEqual(result, {"status": "partial", "images": 0})
+        self.assertEqual(self.session.get.call_count, 2)
+        self.assertEqual(result, {"status": "sent", "images": 1})
         self.context.send_message.assert_awaited_once_with(
-            self.target, MessageChain([Plain(rendered["text"])])
+            self.target,
+            MessageChain([Plain(rendered["text"]), Image("https://i0.hdslb.com/bfs/live/cover.jpg")]),
+        )
+
+    async def test_url_fallback_send_failure_resends_text_only(self):
+        self.session.get.side_effect = aiohttp.ClientConnectionError()
+        self.context.send_message.side_effect = [RuntimeError(), True]
+        event = {"name": "示例主播", "images": ["https://i0.hdslb.com/bfs/live/cover.jpg"]}
+        rendered = delivery.render("live", None, event)
+        result = await delivery.send(self.context, self.session, self.target, rendered)
+        self.assertEqual(result, {"status": "partial", "images": 0})
+        self.assertEqual(self.context.send_message.await_count, 2)
+        self.assertEqual(
+            self.context.send_message.await_args_list[1].args,
+            (self.target, MessageChain([Plain(rendered["text"])])),
+        )
+
+    async def test_live_cover_falls_back_to_second_candidate_with_limit_one(self):
+        png_bytes = base64.b64decode(delivery._sample_image("#00a1d6").split(",", 1)[1])
+        self.session.get.side_effect = [
+            _mock_response(SimpleNamespace(status=404, content_type="text/html", content_length=0)),
+            _mock_response(
+                SimpleNamespace(
+                    status=200,
+                    content_type="image/png",
+                    content_length=len(png_bytes),
+                    content=SimpleNamespace(iter_chunked=lambda _size: _iter_bytes(png_bytes)),
+                )
+            ),
+        ]
+        event = {
+            "name": "示例主播",
+            "images": [
+                "https://i0.hdslb.com/bfs/live/cover.jpg",
+                "https://i0.hdslb.com/bfs/live/keyframe.jpg",
+            ],
+        }
+        rendered = delivery.render("live", None, event)
+        self.assertEqual(rendered["max_images"], 1)
+        self.assertEqual(delivery.render("dynamic", None, {"images": []})["max_images"], 9)
+        result = await delivery.send(self.context, self.session, self.target, rendered)
+        self.assertEqual(self.session.get.call_count, 2)
+        self.assertEqual(result, {"status": "sent", "images": 1})
+        self.context.send_message.assert_awaited_once_with(
+            self.target, MessageChain([Plain(rendered["text"]), Image(png_bytes)])
         )
 
     async def test_bad_urls_and_invalid_image_data_do_not_make_requests(self):

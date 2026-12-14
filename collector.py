@@ -325,14 +325,14 @@ class BiliClient:
                 if type(status) is not int or status not in (0, 1, 2):
                     raise FeedError(f"B 站直播 UID {uid} 返回无效状态")
                 room_id = _numeric_id(room.get("room_id"))
-                cover = _image_url(room.get("cover_from_user")) or _image_url(room.get("keyframe"))
+                covers = _image_list([room.get("cover_from_user"), room.get("keyframe")])
                 states[uid] = {
                     "active": status == 1,
                     "name": _string(room.get("uname")) or uid,
                     "avatar": _avatar_url(room.get("face")),
                     "title": _string(room.get("title")),
                     "url": f"https://live.bilibili.com/{room_id}" if room_id else "",
-                    "images": [cover] if cover else [],
+                    "images": covers,
                 }
         return states
 

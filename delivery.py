@@ -42,14 +42,25 @@ _CDN_HOSTS = {
     f"i{index}.{domain}" for index in range(3) for domain in ("hdslb.com", "biliimg.com")
 }
 _MAX_IMAGES = 9
+_LIVE_IMAGE_LIMIT = 1
 _MAX_IMAGE_BYTES = 3 * 1024 * 1024
 _MAX_TOTAL_BYTES = 8 * 1024 * 1024
 _MAX_IMAGE_PIXELS = 12_000_000
-_IMAGE_TIMEOUT = 3
-_IMAGE_DEADLINE = 8
-_SEND_TIMEOUT = 10
+_IMAGE_TIMEOUT = 8
+_IMAGE_DEADLINE = 20
+_IMAGE_ATTEMPTS = 2
+_RETRY_DELAY = 0.5
+_SEND_TIMEOUT = 30
 _IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF", "AVIF")
 _LOGGER = logging.getLogger(__name__)
+
+
+def _logger():
+    try:
+        from astrbot.api import logger
+        return logger
+    except Exception:
+        return _LOGGER
 
 
 def validate_template(kind: str, template: Mapping) -> dict:
@@ -116,6 +127,7 @@ def render(kind: str, template: Mapping | None, event: Mapping) -> dict:
         "text": text,
         "images": [item for item in images if isinstance(item, str) and item],
         "position": settings["position"],
+        "max_images": _LIVE_IMAGE_LIMIT if kind in ("live", "end") else _MAX_IMAGES,
     }
 
 
@@ -208,32 +220,63 @@ def _validate_image(content: bytes, formats: tuple[str, ...]) -> None:
         image.load()
 
 
-async def _prepare_images(session: aiohttp.ClientSession, sources: list[str]) -> list[bytes]:
+def _fallback_cdn_url(source: str) -> str:
+    if source.startswith(_DATA_PNG):
+        return ""
+    try:
+        return str(_cdn_url(source))
+    except ValueError:
+        return ""
+
+
+async def _prepare_images(
+    session: aiohttp.ClientSession, sources: list[str], limit: int = _MAX_IMAGES
+) -> tuple[list[bytes], list[str]]:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _IMAGE_DEADLINE
-    prepared = []
+    prepared: list[bytes] = []
+    transient_failed: list[str] = []
     remaining_bytes = _MAX_TOTAL_BYTES
-    for source in sources[:_MAX_IMAGES]:
-        time_left = deadline - loop.time()
-        if time_left <= 0 or remaining_bytes <= 0:
+    for source in sources:
+        if len(prepared) >= limit or remaining_bytes <= 0:
             break
-        try:
-            image = await asyncio.wait_for(
-                _image_bytes(session, source, min(remaining_bytes, _MAX_IMAGE_BYTES)),
-                timeout=min(time_left, _IMAGE_TIMEOUT),
-            )
-        except (
-            aiohttp.ClientError,
-            asyncio.TimeoutError,
-            OSError,
-            SyntaxError,
-            ValueError,
-            PillowImage.DecompressionBombError,
-        ):
-            continue
-        prepared.append(image)
-        remaining_bytes -= len(image)
-    return prepared
+        source_for_log = "内嵌图片" if source.startswith(_DATA_PNG) else source
+        last_exc: Exception | None = None
+        last_transient = False
+        for attempt in range(_IMAGE_ATTEMPTS):
+            time_left = deadline - loop.time()
+            if time_left <= 0:
+                if last_exc is None:
+                    last_exc = asyncio.TimeoutError()
+                    last_transient = True
+                break
+            try:
+                image = await asyncio.wait_for(
+                    _image_bytes(session, source, min(remaining_bytes, _MAX_IMAGE_BYTES)),
+                    timeout=min(time_left, _IMAGE_TIMEOUT),
+                )
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                last_exc = exc
+                last_transient = True
+                if attempt + 1 < _IMAGE_ATTEMPTS and deadline - loop.time() > _RETRY_DELAY:
+                    await asyncio.sleep(_RETRY_DELAY)
+                    continue
+                break
+            except Exception as exc:
+                last_exc = exc
+                last_transient = False
+                break
+            else:
+                prepared.append(image)
+                remaining_bytes -= len(image)
+                last_exc = None
+                break
+
+        if last_exc is not None:
+            _logger().warning("B 站通知图片下载失败（%s）：%s", type(last_exc).__name__, source_for_log)
+            if last_transient and (fallback_url := _fallback_cdn_url(source)):
+                transient_failed.append(fallback_url)
+    return prepared, transient_failed
 
 
 async def send(
@@ -243,25 +286,56 @@ async def send(
     from astrbot.api.event import MessageChain
     from astrbot.api.message_components import Image, Plain
 
+    raw_limit = rendered.get("max_images", _MAX_IMAGES)
+    limit = max(1, min(_MAX_IMAGES, raw_limit)) if type(raw_limit) is int else _MAX_IMAGES
     sources = rendered["images"]
-    prepared = []
+    wanted = min(limit, len(sources))
+    prepared: list[bytes] = []
+    transient_failed: list[str] = []
     if sources:
         if session is None:
             async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as image_session:
-                prepared = await _prepare_images(image_session, sources)
+                prepared, transient_failed = await _prepare_images(image_session, sources, limit)
         else:
-            prepared = await _prepare_images(session, sources)
+            prepared, transient_failed = await _prepare_images(session, sources, limit)
 
-    images = [Image.fromBytes(data) for data in prepared]
+    byte_images = [Image.fromBytes(data) for data in prepared]
+    images = list(byte_images)
+    url_count = 0
+    for url in transient_failed:
+        if len(images) >= wanted:
+            break
+        images.append(Image.fromURL(str(_cdn_url(url))))
+        url_count += 1
+
     text = [Plain(rendered["text"])] if rendered["text"].strip() else []
     chain = images + text if rendered["position"] == "before" else text + images
     if not chain:
         return {"status": "failed", "images": 0}
+
+    log = _logger()
+    sent = False
+    delivered = len(images)
     try:
-        sent = await asyncio.wait_for(context.send_message(target, MessageChain(chain)), _SEND_TIMEOUT)
+        sent = bool(await asyncio.wait_for(context.send_message(target, MessageChain(chain)), _SEND_TIMEOUT))
     except Exception as exc:
-        _LOGGER.warning("发送 B 站通知失败（%s）", type(exc).__name__)
-        return {"status": "failed", "images": 0}
+        log.warning("发送 B 站通知失败（%s）", type(exc).__name__)
+    if not sent and url_count > 0:
+        fallback_chain = byte_images + text if rendered["position"] == "before" else text + byte_images
+        if fallback_chain:
+            log.warning("携带图片 URL 发送 B 站通知失败，回退为仅发送已下载内容")
+            try:
+                sent = bool(
+                    await asyncio.wait_for(
+                        context.send_message(target, MessageChain(fallback_chain)), _SEND_TIMEOUT
+                    )
+                )
+                if sent:
+                    delivered = len(byte_images)
+            except Exception as exc:
+                log.warning("回退发送 B 站通知失败（%s）", type(exc).__name__)
     if not sent:
         return {"status": "failed", "images": 0}
-    return {"status": "sent" if len(images) == len(sources) else "partial", "images": len(images)}
+    if delivered < wanted:
+        log.warning("B 站通知图片未全部发送：%d/%d", delivered, wanted)
+    return {"status": "sent" if delivered >= wanted else "partial", "images": delivered}

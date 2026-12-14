@@ -67,6 +67,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         session = Session(
             Response(200, {"code": 0, "data": {
                 "11": {"live_status": 1, "room_id": 50, "uname": "UP 主", "title": "直播",
+                       "cover_from_user": "//i0.hdslb.com/cover.jpg",
                        "keyframe": "//i0.hdslb.com/live.jpg", "face": "//i2.hdslb.com/face.jpg"},
                 "12": {"live_status": 2, "room_id": 55},
             }}),
@@ -76,7 +77,8 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         states = await client.live_states(["11", "12", "13"])
         self.assertEqual(states["11"], {
             "active": True, "name": "UP 主", "title": "直播",
-            "url": "https://live.bilibili.com/50", "images": ["https://i0.hdslb.com/live.jpg"],
+            "url": "https://live.bilibili.com/50",
+            "images": ["https://i0.hdslb.com/cover.jpg", "https://i0.hdslb.com/live.jpg"],
             "avatar": "https://i2.hdslb.com/face.jpg",
         })
         self.assertFalse(states["12"]["active"])
