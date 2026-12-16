@@ -32,6 +32,8 @@ _WBI_POSITIONS = (
     27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
 )
 _WBI_EXCLUDED = str.maketrans("", "", "!'()*")
+_LIVE_DYNAMIC_TYPES = frozenset({"DYNAMIC_TYPE_LIVE", "DYNAMIC_TYPE_LIVE_RCMD"})
+_LIVE_MAJOR_TYPES = frozenset({"MAJOR_TYPE_LIVE", "MAJOR_TYPE_LIVE_RCMD"})
 
 
 class FeedError(Exception):
@@ -140,6 +142,18 @@ def _dynamic_content(item: dict) -> tuple[dict, str, str, list[str]]:
     if isinstance(covers, list):
         images.extend(covers)
     return author, title, text, _image_list(images)
+
+
+def _is_live_dynamic(item: dict) -> bool:
+    if _string(item.get("type")) in _LIVE_DYNAMIC_TYPES:
+        return True
+    modules = _object(item.get("modules"))
+    dynamic = _object(modules.get("module_dynamic"))
+    major = _object(dynamic.get("major"))
+    if _string(major.get("type")) in _LIVE_MAJOR_TYPES:
+        return True
+    author = _object(modules.get("module_author"))
+    return _string(author.get("pub_action")) == "直播了"
 
 
 def _parse_dynamic(item: dict, dynamic_id: str, uid: str) -> dict:
@@ -361,7 +375,7 @@ class BiliClient:
         posts = []
         for value in items:
             item = _object(value)
-            if item.get("type") == "DYNAMIC_TYPE_NONE":
+            if item.get("type") == "DYNAMIC_TYPE_NONE" or _is_live_dynamic(item):
                 continue
             dynamic_id = _numeric_id(item.get("id_str"))
             if not dynamic_id:

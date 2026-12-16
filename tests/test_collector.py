@@ -39,10 +39,12 @@ class Session:
         return self.responses.popleft()
 
 
-def post(dynamic_id, kind, *, name="测试账号", face="", text="", major=None, orig=None, pub_ts=None):
+def post(dynamic_id, kind, *, name="测试账号", face="", text="", major=None, orig=None, pub_ts=None, pub_action=None):
     author = {"name": name, "face": face}
     if pub_ts is not None:
         author["pub_ts"] = pub_ts
+    if pub_action is not None:
+        author["pub_action"] = pub_action
     return {
         "id_str": dynamic_id,
         "type": f"DYNAMIC_TYPE_{kind}",
@@ -132,6 +134,23 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["headers"]["Cookie"], "buvid3=guest-identifier")
         self.assertEqual(request["params"]["host_mid"], "21")
         self.assertIn("w_rid", request["params"])
+
+    async def test_dynamics_skips_live_broadcast_items_but_keeps_forwards(self):
+        items = [
+            post("201", "LIVE_RCMD", major={"type": "MAJOR_TYPE_LIVE_RCMD"}, pub_action="直播了"),
+            post("202", "LIVE", major={"type": "MAJOR_TYPE_LIVE"}),
+            post("203", "COMMON_SQUARE", major={"type": "MAJOR_TYPE_LIVE_RCMD"}),
+            post("204", "WORD", pub_action="直播了"),
+            post("205", "WORD", text="正常文字动态"),
+            post("206", "FORWARD", text="来围观", orig=post("200", "LIVE_RCMD", name="好友", pub_action="直播了")),
+        ]
+        session = Session(
+            Response(200, {"code": 0, "data": {"b_3": "guest-identifier"}}),
+            Response(200, {"code": -101, "data": _KEY_RESPONSE}),
+            Response(200, {"code": 0, "data": {"items": items}}),
+        )
+        posts = await BiliClient(session).dynamics("20")
+        self.assertEqual([item["id"] for item in posts], ["205", "206"])
 
     def test_dynamic_ignores_invalid_publication_timestamps(self):
         for value in (True, 0, -1, "昨天", "0", "9" * 40, 1700000000.0):
