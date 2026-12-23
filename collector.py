@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import time
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
@@ -34,6 +35,11 @@ _WBI_POSITIONS = (
 _WBI_EXCLUDED = str.maketrans("", "", "!'()*")
 _LIVE_DYNAMIC_TYPES = frozenset({"DYNAMIC_TYPE_LIVE", "DYNAMIC_TYPE_LIVE_RCMD"})
 _LIVE_MAJOR_TYPES = frozenset({"MAJOR_TYPE_LIVE", "MAJOR_TYPE_LIVE_RCMD"})
+_BV_PATTERN = re.compile(r"(?<![0-9A-Za-z])(BV[0-9A-Za-z]{10})(?![0-9A-Za-z])")
+_VIDEO_URL_PATTERN = re.compile(
+    r"(?:https?:)?//(?:www\.|m\.)?bilibili\.com/video/(BV[0-9A-Za-z]{10}|av[0-9]+)",
+    re.IGNORECASE,
+)
 
 
 class FeedError(Exception):
@@ -120,7 +126,64 @@ def _wbi_key(data: dict) -> str:
     return "".join(combined[index] for index in _WBI_POSITIONS)
 
 
-def _dynamic_content(item: dict) -> tuple[dict, str, str, list[str]]:
+def _find_bvid(value: str) -> str:
+    match = _BV_PATTERN.search(value)
+    return match.group(1) if match else ""
+
+
+def _video_url(bvid: str = "", jump_url: str = "") -> str:
+    cleaned_bvid = _find_bvid(bvid)
+    if cleaned_bvid:
+        return f"https://www.bilibili.com/video/{cleaned_bvid}"
+    match = _VIDEO_URL_PATTERN.search(jump_url)
+    if match:
+        video_id = match.group(1)
+        if video_id.lower().startswith("av"):
+            video_id = "av" + video_id[2:]
+        return f"https://www.bilibili.com/video/{video_id}"
+    return ""
+
+
+def _extract_video(dynamic: dict, card: dict, text: str) -> tuple[str, str, list[str]]:
+    url = _video_url(_string(card.get("bvid")), _string(card.get("jump_url")))
+    if url:
+        return url, _find_bvid(url), _image_list([card.get("cover")])
+
+    additional = _object(dynamic.get("additional"))
+    if _string(additional.get("type")) == "ADDITIONAL_TYPE_UGC":
+        ugc = _object(additional.get("ugc"))
+        jump_url = _string(ugc.get("jump_url"))
+        bvid = _find_bvid(_string(ugc.get("bvid")) or _string(ugc.get("id_str")) or jump_url)
+        url = _video_url(bvid, jump_url)
+        if url:
+            return url, bvid, _image_list([ugc.get("cover")])
+
+    for container in (_object(dynamic.get("desc")), _object(card.get("summary"))):
+        nodes = container.get("rich_text_nodes")
+        if not isinstance(nodes, list):
+            continue
+        for entry in nodes:
+            node = _object(entry)
+            node_type = _string(node.get("type"))
+            if node_type == "RICH_TEXT_NODE_TYPE_BV":
+                url = _video_url(
+                    _string(node.get("rid")) or _string(node.get("text")),
+                    _string(node.get("jump_url")),
+                )
+            else:
+                url = _video_url(
+                    "", _string(node.get("jump_url")) or _string(node.get("text"))
+                )
+            if url:
+                return url, _find_bvid(url), []
+
+    url = _video_url("", text) or _video_url(text)
+    if url:
+        return url, _find_bvid(url), []
+    return "", "", []
+
+
+def _dynamic_content(item: dict) -> tuple[dict, str, str, list[str], str, str, bool]:
     modules = _object(item.get("modules"))
     author = _object(modules.get("module_author"))
     dynamic = _object(modules.get("module_dynamic"))
@@ -141,7 +204,10 @@ def _dynamic_content(item: dict) -> tuple[dict, str, str, list[str]]:
     covers = card.get("covers")
     if isinstance(covers, list):
         images.extend(covers)
-    return author, title, text, _image_list(images)
+    video_url, video_bvid, video_covers = _extract_video(dynamic, card, text)
+    if video_covers:
+        images.extend(video_covers)
+    return author, title, text, _image_list(images), video_url, video_bvid, bool(video_covers)
 
 
 def _is_live_dynamic(item: dict) -> bool:
@@ -156,20 +222,27 @@ def _is_live_dynamic(item: dict) -> bool:
     return _string(author.get("pub_action")) == "直播了"
 
 
-def _parse_dynamic(item: dict, dynamic_id: str, uid: str) -> dict:
-    author, title, text, images = _dynamic_content(item)
+def _parse_dynamic_with_video(item: dict, dynamic_id: str, uid: str) -> tuple[dict, str]:
+    author, title, text, images, video_url, video_bvid, has_video_cover = _dynamic_content(item)
     published_at = _numeric_id(author.get("pub_ts"))
     forwarded = item.get("type") == "DYNAMIC_TYPE_FORWARD"
     original = _object(item.get("orig"))
     if forwarded and original:
-        source_author, source_title, source_text, source_images = _dynamic_content(original)
+        (
+            source_author, source_title, source_text, source_images,
+            orig_video_url, orig_bvid, orig_has_video_cover,
+        ) = _dynamic_content(original)
         source = "\n".join(value for value in (source_title, source_text) if value)
         if source:
             name = _string(source_author.get("name"))
             quote = f"原动态｜{name}：{source}" if name else f"原动态｜{source}"
             text = f"{text}\n\n{quote}" if text else quote
         images = _image_list(images + source_images)
-    return {
+        if not video_url and orig_video_url:
+            video_url = orig_video_url
+            video_bvid = orig_bvid
+            has_video_cover = orig_has_video_cover
+    post = {
         "id": dynamic_id,
         "name": _string(author.get("name")) or uid,
         "avatar": _avatar_url(author.get("face")),
@@ -179,9 +252,14 @@ def _parse_dynamic(item: dict, dynamic_id: str, uid: str) -> dict:
         "action": _string(author.get("pub_action")) or (
             "转发了动态" if forwarded else "发布了动态"
         ),
-        "url": f"https://t.bilibili.com/{dynamic_id}",
+        "url": video_url or f"https://t.bilibili.com/{dynamic_id}",
         "images": images,
     }
+    return post, (video_bvid if video_bvid and not has_video_cover else "")
+
+
+def _parse_dynamic(item: dict, dynamic_id: str, uid: str) -> dict:
+    return _parse_dynamic_with_video(item, dynamic_id, uid)[0]
 
 
 class BiliClient:
@@ -350,6 +428,16 @@ class BiliClient:
                 }
         return states
 
+    async def video_cover(self, bvid: str) -> str:
+        if not _BV_PATTERN.fullmatch(bvid):
+            return ""
+        data = await self._request(
+            "GET", f"{_API}/x/web-interface/view", f"查询视频封面 {bvid}",
+            referer=f"https://www.bilibili.com/video/{bvid}/",
+            params={"bvid": bvid},
+        )
+        return _image_url(data.get("pic"))
+
     async def dynamics(self, uid: str) -> list[dict]:
         uid = _numeric_id(uid)
         if not uid:
@@ -373,6 +461,8 @@ class BiliClient:
         if not isinstance(items, list):
             raise FeedError(f"B 站动态 UID {uid} 响应缺少有效动态列表")
         posts = []
+        cover_cache: dict[str, str] = {}
+        cover_rate_limited = False
         for value in items:
             item = _object(value)
             if item.get("type") == "DYNAMIC_TYPE_NONE" or _is_live_dynamic(item):
@@ -380,5 +470,17 @@ class BiliClient:
             dynamic_id = _numeric_id(item.get("id_str"))
             if not dynamic_id:
                 raise FeedError(f"B 站动态 UID {uid} 响应缺少有效动态 ID")
-            posts.append(_parse_dynamic(item, dynamic_id, uid))
+            post, bvid_to_fetch = _parse_dynamic_with_video(item, dynamic_id, uid)
+            if bvid_to_fetch and not cover_rate_limited:
+                if bvid_to_fetch not in cover_cache:
+                    try:
+                        cover_cache[bvid_to_fetch] = await self.video_cover(bvid_to_fetch)
+                    except FeedError as error:
+                        cover_cache[bvid_to_fetch] = ""
+                        if error.rate_limited:
+                            cover_rate_limited = True
+                cover = cover_cache[bvid_to_fetch]
+                if cover:
+                    post["images"] = _image_list([*post["images"], cover])
+            posts.append(post)
         return posts

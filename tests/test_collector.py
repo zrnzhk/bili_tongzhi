@@ -96,7 +96,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         cover = "https://i0.hdslb.com/cover.jpg"
         video = post("101", "AV", name="原作者", pub_ts=1700000001, major={
             "type": "MAJOR_TYPE_ARCHIVE",
-            "archive": {"title": "视频标题", "desc": "视频说明", "cover": cover},
+            "archive": {"title": "视频标题", "desc": "视频说明", "bvid": "BV1xx411c7mD", "cover": cover},
         })
         items = [
             post("100", "WORD", face="http://i1.hdslb.com/bfs/face/sample.jpg", text="纯文字",
@@ -123,8 +123,9 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(forward["avatar"], "")
         self.assertEqual(forward["published_at"], 1700000003)
         self.assertEqual((clip["title"], clip["images"]), ("视频标题", [cover]))
+        self.assertEqual(clip["url"], "https://www.bilibili.com/video/BV1xx411c7mD")
         self.assertEqual((picture["text"], picture["images"]), ("图片说明", [photo]))
-        self.assertEqual(forward["url"], "https://t.bilibili.com/103")
+        self.assertEqual(forward["url"], "https://www.bilibili.com/video/BV1xx411c7mD")
         self.assertEqual(forward["images"], [cover])
         self.assertIn("转发理由", forward["text"])
         self.assertIn("原作者：视频标题", forward["text"])
@@ -151,6 +152,55 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         )
         posts = await BiliClient(session).dynamics("20")
         self.assertEqual([item["id"] for item in posts], ["205", "206"])
+
+    async def test_dynamics_extracts_ugc_card_and_video_link_cover(self):
+        ugc_cover = "https://i0.hdslb.com/bfs/archive/ugc.jpg"
+        link_cover = "https://i0.hdslb.com/bfs/archive/link.jpg"
+        ugc_item = post("301", "WORD", text="推荐这个视频")
+        ugc_item["modules"]["module_dynamic"]["additional"] = {
+            "type": "ADDITIONAL_TYPE_UGC",
+            "ugc": {
+                "title": "关联视频",
+                "cover": ugc_cover,
+                "jump_url": "//www.bilibili.com/video/BV1Ab411c7De/",
+            },
+        }
+        link_item = post("302", "WORD", text="https://www.bilibili.com/video/BV1Xy411c7Fg")
+        opus_link_item = post("303", "DRAW", major={
+            "type": "MAJOR_TYPE_OPUS",
+            "opus": {
+                "summary": {
+                    "text": "点这里看视频",
+                    "rich_text_nodes": [
+                        {
+                            "type": "RICH_TEXT_NODE_TYPE_BV",
+                            "rid": "BV1Mn411c7Hi",
+                            "jump_url": "//www.bilibili.com/video/BV1Mn411c7Hi",
+                        }
+                    ],
+                },
+                "pics": [],
+            },
+        })
+        plain_forward = post("304", "FORWARD", text="转发", orig=post("300", "WORD", text="原文字"))
+        session = Session(
+            Response(200, {"code": 0, "data": {"b_3": "guest-identifier"}}),
+            Response(200, {"code": -101, "data": _KEY_RESPONSE}),
+            Response(200, {"code": 0, "data": {"items": [ugc_item, link_item, opus_link_item, plain_forward]}}),
+            Response(200, {"code": 0, "data": {"pic": link_cover}}),
+            Response(429, None),
+        )
+        ugc, linked, opus_linked, forward = await BiliClient(session).dynamics("20")
+        self.assertEqual(ugc["url"], "https://www.bilibili.com/video/BV1Ab411c7De")
+        self.assertEqual(ugc["images"], [ugc_cover])
+        self.assertEqual(linked["url"], "https://www.bilibili.com/video/BV1Xy411c7Fg")
+        self.assertEqual(linked["images"], [link_cover])
+        self.assertEqual(opus_linked["url"], "https://www.bilibili.com/video/BV1Mn411c7Hi")
+        self.assertEqual(opus_linked["images"], [])
+        self.assertEqual(forward["url"], "https://t.bilibili.com/304")
+        self.assertEqual(session.calls[3][1], "https://api.bilibili.com/x/web-interface/view")
+        self.assertEqual(session.calls[3][2]["params"], {"bvid": "BV1Xy411c7Fg"})
+        self.assertNotIn("Cookie", session.calls[3][2]["headers"])
 
     def test_dynamic_ignores_invalid_publication_timestamps(self):
         for value in (True, 0, -1, "昨天", "0", "9" * 40, 1700000000.0):
