@@ -191,11 +191,16 @@ def _dynamic_content(item: dict) -> tuple[dict, str, str, list[str], str, str, b
     major_type = _string(major.get("type")).removeprefix("MAJOR_TYPE_").lower()
     card = _object(major.get(major_type))
     title = _string(card.get("title"))
+    card_desc = _string(card.get("desc"))
+    if card_desc == "-":
+        card_desc = ""
     text = (
         _string(_object(dynamic.get("desc")).get("text"))
         or _string(_object(card.get("summary")).get("text"))
-        or _string(card.get("desc"))
+        or card_desc
     )
+    if title and text == title:
+        text = ""
     images = [card.get("cover")]
     for field, key in (("pics", "url"), ("items", "src")):
         entries = card.get(field)

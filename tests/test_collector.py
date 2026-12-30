@@ -202,6 +202,35 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.calls[3][2]["params"], {"bvid": "BV1Xy411c7Fg"})
         self.assertNotIn("Cookie", session.calls[3][2]["headers"])
 
+    def test_dynamic_deduplicates_title_and_ignores_dash_placeholder_desc(self):
+        dup_video = post("401", "AV", name="原作者", major={
+            "type": "MAJOR_TYPE_ARCHIVE",
+            "archive": {
+                "title": "轮子妈也成完美机制怪了",
+                "desc": "轮子妈也成完美机制怪了",
+                "bvid": "BV1NF2LzHEX7",
+            },
+        })
+        dash_video = post("402", "AV", name="原作者", major={
+            "type": "MAJOR_TYPE_ARCHIVE",
+            "archive": {"title": "无简介视频", "desc": "-", "bvid": "BV1xx411c7mD"},
+        })
+        forwarded = post("403", "FORWARD", text="转发", orig=dup_video)
+        word_dash = post("404", "WORD", text="-")
+
+        parsed_dup = _parse_dynamic(dup_video, "401", "20")
+        self.assertEqual((parsed_dup["title"], parsed_dup["text"]), ("轮子妈也成完美机制怪了", ""))
+
+        parsed_dash = _parse_dynamic(dash_video, "402", "20")
+        self.assertEqual((parsed_dash["title"], parsed_dash["text"]), ("无简介视频", ""))
+
+        parsed_forward = _parse_dynamic(forwarded, "403", "20")
+        self.assertEqual(parsed_forward["text"], "转发\n\n原动态｜原作者：轮子妈也成完美机制怪了")
+        self.assertEqual(parsed_forward["text"].count("轮子妈也成完美机制怪了"), 1)
+
+        parsed_word = _parse_dynamic(word_dash, "404", "20")
+        self.assertEqual(parsed_word["text"], "-")
+
     def test_dynamic_ignores_invalid_publication_timestamps(self):
         for value in (True, 0, -1, "昨天", "0", "9" * 40, 1700000000.0):
             with self.subTest(value=value):

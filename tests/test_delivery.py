@@ -2,10 +2,12 @@ import base64
 import sys
 import unittest
 from dataclasses import dataclass
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
+from PIL import Image as PillowImage
 
 try:
     from astrbot_plugin_bili_tongzhi import delivery
@@ -158,6 +160,146 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(url), "https://i2.hdslb.com/bfs/live/cover.jpg")
         self.assertFalse(self.session.get.call_args.kwargs["allow_redirects"])
         self.assertNotIn("Cookie", self.session.get.call_args.kwargs["headers"])
+
+    async def test_12mp_smartphone_photo_downloads_and_sends(self):
+        encoded = BytesIO()
+        with PillowImage.new("RGB", (4032, 3024), "#00a1d6") as image:
+            image.save(encoded, format="JPEG")
+        jpeg_bytes = encoded.getvalue()
+        self.session.get.return_value = _mock_response(
+            SimpleNamespace(
+                status=200,
+                content_type="image/jpeg",
+                content_length=len(jpeg_bytes),
+                content=SimpleNamespace(iter_chunked=lambda _size: _iter_bytes(jpeg_bytes)),
+            )
+        )
+        event = {
+            "name": "示例 UP 主",
+            "images": ["http://i0.hdslb.com/bfs/new_dyn/sample.jpg"],
+        }
+        rendered = delivery.render("dynamic", None, event)
+        result = await delivery.send(self.context, self.session, self.target, rendered)
+        self.assertEqual(result, {"status": "sent", "images": 1})
+        self.assertEqual(self.session.get.call_count, 1)
+        self.context.send_message.assert_awaited_once_with(
+            self.target, MessageChain([Plain(rendered["text"]), Image(jpeg_bytes)])
+        )
+
+    async def test_oversized_pixel_and_byte_cdn_images_fallback_to_url_without_retry(self):
+        png_bytes = base64.b64decode(delivery._sample_image("#00a1d6").split(",", 1)[1])
+
+        with self.subTest(case="pixel_limit"), patch.object(delivery, "_MAX_IMAGE_PIXELS", 100):
+            self.session.get.reset_mock()
+            self.context.send_message.reset_mock()
+            self.session.get.return_value = _mock_response(
+                SimpleNamespace(
+                    status=200,
+                    content_type="image/png",
+                    content_length=len(png_bytes),
+                    content=SimpleNamespace(iter_chunked=lambda _size: _iter_bytes(png_bytes)),
+                )
+            )
+            url = "https://i0.hdslb.com/bfs/new_dyn/big.png"
+            rendered = delivery.render("dynamic", None, {"name": "示例 UP 主", "images": [url]})
+            result = await delivery.send(self.context, self.session, self.target, rendered)
+            self.assertEqual(self.session.get.call_count, 1)
+            self.assertEqual(result, {"status": "sent", "images": 1})
+            self.context.send_message.assert_awaited_once_with(
+                self.target, MessageChain([Plain(rendered["text"]), Image(url)])
+            )
+
+        with self.subTest(case="byte_limit"), patch.object(delivery, "_MAX_IMAGE_BYTES", 10):
+            self.session.get.reset_mock()
+            self.context.send_message.reset_mock()
+            self.session.get.return_value = _mock_response(
+                SimpleNamespace(status=200, content_type="image/jpeg", content_length=100)
+            )
+            url = "https://i0.hdslb.com/bfs/new_dyn/large.jpg"
+            rendered = delivery.render("dynamic", None, {"name": "示例 UP 主", "images": [url]})
+            result = await delivery.send(self.context, self.session, self.target, rendered)
+            self.assertEqual(self.session.get.call_count, 1)
+            self.assertEqual(result, {"status": "sent", "images": 1})
+            self.context.send_message.assert_awaited_once_with(
+                self.target, MessageChain([Plain(rendered["text"]), Image(url)])
+            )
+
+        with self.subTest(case="inline_pixel_limit"), patch.object(delivery, "_MAX_IMAGE_PIXELS", 100):
+            self.session.get.reset_mock()
+            self.context.send_message.reset_mock()
+            rendered = delivery.render("live", None, delivery.sample("live"))
+            result = await delivery.send(self.context, self.session, self.target, rendered)
+            self.assertEqual(result, {"status": "partial", "images": 0})
+            self.session.get.assert_not_called()
+
+    async def test_total_byte_budget_exhausted_falls_back_remaining_cdn_images_to_url(self):
+        png_bytes = base64.b64decode(delivery._sample_image("#00a1d6").split(",", 1)[1])
+        first_url = "https://i0.hdslb.com/bfs/new_dyn/first.png"
+        second_url = "https://i0.hdslb.com/bfs/new_dyn/second.png"
+        self.session.get.return_value = _mock_response(
+            SimpleNamespace(
+                status=200,
+                content_type="image/png",
+                content_length=len(png_bytes),
+                content=SimpleNamespace(iter_chunked=lambda _size: _iter_bytes(png_bytes)),
+            )
+        )
+        with patch.object(delivery, "_MAX_TOTAL_BYTES", len(png_bytes)):
+            rendered = delivery.render(
+                "dynamic", None, {"name": "示例 UP 主", "images": [first_url, second_url]}
+            )
+            result = await delivery.send(self.context, self.session, self.target, rendered)
+        self.assertEqual(self.session.get.call_count, 1)
+        self.assertEqual(result, {"status": "sent", "images": 2})
+        self.context.send_message.assert_awaited_once_with(
+            self.target,
+            MessageChain([Plain(rendered["text"]), Image(png_bytes), Image(second_url)]),
+        )
+
+    def test_render_omits_blank_lines_from_empty_fields_but_keeps_intentional_breaks(self):
+        empty_title = delivery.render("dynamic", None, {
+            "published_at": 1798621106,
+            "name": "炫神_",
+            "action": "发布了动态",
+            "title": "",
+            "text": "[星星眼][星星眼]",
+            "url": "https://t.bilibili.com/1287556918199451656",
+        })
+        self.assertEqual(
+            empty_title["text"],
+            "发布时间：2026-12-30 16:58:26\n炫神_ 发布了动态\n[星星眼][星星眼]\nhttps://t.bilibili.com/1287556918199451656",
+        )
+
+        empty_text = delivery.render("dynamic", None, {
+            "published_at": 1798621501,
+            "name": "yizhilugou",
+            "action": "投稿了视频",
+            "title": "轮子妈也成完美机制怪了？？海克斯大乱斗天胡集锦！",
+            "text": "",
+            "url": "https://www.bilibili.com/video/BV1NF2LzHEX7",
+        })
+        self.assertEqual(
+            empty_text["text"],
+            "发布时间：2026-12-30 17:05:01\nyizhilugou 投稿了视频\n轮子妈也成完美机制怪了？？海克斯大乱斗天胡集锦！\nhttps://www.bilibili.com/video/BV1NF2LzHEX7",
+        )
+
+        forwarded = delivery.render("dynamic", None, {
+            "published_at": 1798621501,
+            "name": "转发者",
+            "action": "转发了动态",
+            "title": "",
+            "text": "转发理由\n\n原动态｜原作者：轮子妈也成完美机制怪了",
+            "url": "https://t.bilibili.com/123",
+        })
+        self.assertIn("转发理由\n\n原动态｜原作者：轮子妈也成完美机制怪了", forwarded["text"])
+        self.assertNotIn("转发了动态\n\n转发理由", forwarded["text"])
+
+        custom = delivery.render("dynamic", {"text": "{name} {action}\n\n{url}"}, {
+            "name": "示例 UP 主",
+            "action": "发布了动态",
+            "url": "https://t.bilibili.com/123",
+        })
+        self.assertEqual(custom["text"], "示例 UP 主 发布了动态\n\nhttps://t.bilibili.com/123")
 
     def test_template_accepts_literal_braces_and_rejects_format_expressions(self):
         rendered = delivery.render("live", {"text": "{{开播}} {name}"}, {"name": "示例{title}"})

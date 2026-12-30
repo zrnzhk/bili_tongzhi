@@ -43,9 +43,9 @@ _CDN_HOSTS = {
 }
 _MAX_IMAGES = 9
 _LIVE_IMAGE_LIMIT = 1
-_MAX_IMAGE_BYTES = 5 * 1024 * 1024
-_MAX_TOTAL_BYTES = 8 * 1024 * 1024
-_MAX_IMAGE_PIXELS = 12_000_000
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_TOTAL_BYTES = 20 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 64_000_000
 _IMAGE_TIMEOUT = 8
 _IMAGE_DEADLINE = 20
 _IMAGE_ATTEMPTS = 2
@@ -104,6 +104,16 @@ def _published_at(value) -> str:
     return "未知"
 
 
+def _format_template(template_text: str, values: Mapping[str, str]) -> str:
+    lines = []
+    for raw_line in template_text.splitlines():
+        rendered_line = raw_line.format_map(values)
+        if raw_line.strip() and not rendered_line.strip():
+            continue
+        lines.append(rendered_line)
+    return "\n".join(lines).strip()
+
+
 def render(kind: str, template: Mapping | None, event: Mapping) -> dict:
     settings = validate_template(kind, {} if template is None else template)
     template_kind = "live" if kind == "end" else kind
@@ -116,9 +126,9 @@ def render(kind: str, template: Mapping | None, event: Mapping) -> dict:
         values["published_at"] = _published_at(event.get("published_at"))
     else:
         values["action"] = _LIVE_ACTIONS[kind]
-    text = settings["text"].format_map(values).strip()
+    text = _format_template(settings["text"], values)
     if not text:
-        text = DEFAULTS[template_kind]["text"].format_map(values).strip()
+        text = _format_template(DEFAULTS[template_kind]["text"], values)
 
     images = event.get("images", []) if settings["images"] else []
     if not isinstance(images, (list, tuple)):
@@ -173,6 +183,10 @@ def _cdn_url(source: str) -> URL:
     return url.with_scheme("https").with_fragment(None)
 
 
+class _ImageLimitError(ValueError):
+    pass
+
+
 async def _image_bytes(
     session: aiohttp.ClientSession, source: str, size_limit: int
 ) -> bytes:
@@ -180,7 +194,7 @@ async def _image_bytes(
     if is_inline:
         payload = source.removeprefix(_DATA_PNG)
         if len(payload) > ((size_limit + 2) // 3) * 4:
-            raise ValueError("图片过大")
+            raise _ImageLimitError("图片过大")
         content = base64.b64decode(payload, validate=True)
     else:
         async with session.get(
@@ -199,16 +213,16 @@ async def _image_bytes(
             ):
                 raise ValueError("图片下载失败")
             if response.content_length is not None and response.content_length > size_limit:
-                raise ValueError("图片过大")
+                raise _ImageLimitError("图片过大")
             data = bytearray()
             async for chunk in response.content.iter_chunked(64 * 1024):
                 data.extend(chunk)
                 if len(data) > size_limit:
-                    raise ValueError("图片过大")
+                    raise _ImageLimitError("图片过大")
             content = bytes(data)
 
     if len(content) > size_limit:
-        raise ValueError("图片过大")
+        raise _ImageLimitError("图片过大")
     await asyncio.to_thread(_validate_image, content, ("PNG",) if is_inline else _IMAGE_FORMATS)
     return content
 
@@ -216,7 +230,7 @@ async def _image_bytes(
 def _validate_image(content: bytes, formats: tuple[str, ...]) -> None:
     with PillowImage.open(BytesIO(content), formats=formats) as image:
         if image.width * image.height > _MAX_IMAGE_PIXELS:
-            raise ValueError("图片尺寸过大")
+            raise _ImageLimitError(f"图片尺寸过大（{image.width}x{image.height}）")
         image.load()
 
 
@@ -235,20 +249,27 @@ async def _prepare_images(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _IMAGE_DEADLINE
     prepared: list[bytes] = []
-    transient_failed: list[str] = []
+    fallback_urls: list[str] = []
     remaining_bytes = _MAX_TOTAL_BYTES
     for source in sources:
-        if len(prepared) >= limit or remaining_bytes <= 0:
+        if len(prepared) >= limit:
             break
         source_for_log = "内嵌图片" if source.startswith(_DATA_PNG) else source
+        if remaining_bytes <= 0:
+            if len(prepared) + len(fallback_urls) >= limit:
+                break
+            _logger().warning("B 站通知图片下载跳过（总大小超过上限）：%s", source_for_log)
+            if fallback_url := _fallback_cdn_url(source):
+                fallback_urls.append(fallback_url)
+            continue
         last_exc: Exception | None = None
-        last_transient = False
+        allow_url_fallback = False
         for attempt in range(_IMAGE_ATTEMPTS):
             time_left = deadline - loop.time()
             if time_left <= 0:
                 if last_exc is None:
                     last_exc = asyncio.TimeoutError()
-                    last_transient = True
+                    allow_url_fallback = True
                 break
             try:
                 image = await asyncio.wait_for(
@@ -257,14 +278,18 @@ async def _prepare_images(
                 )
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
                 last_exc = exc
-                last_transient = True
+                allow_url_fallback = True
                 if attempt + 1 < _IMAGE_ATTEMPTS and deadline - loop.time() > _RETRY_DELAY:
                     await asyncio.sleep(_RETRY_DELAY)
                     continue
                 break
+            except _ImageLimitError as exc:
+                last_exc = exc
+                allow_url_fallback = True
+                break
             except Exception as exc:
                 last_exc = exc
-                last_transient = False
+                allow_url_fallback = False
                 break
             else:
                 prepared.append(image)
@@ -273,10 +298,15 @@ async def _prepare_images(
                 break
 
         if last_exc is not None:
-            _logger().warning("B 站通知图片下载失败（%s）：%s", type(last_exc).__name__, source_for_log)
-            if last_transient and (fallback_url := _fallback_cdn_url(source)):
-                transient_failed.append(fallback_url)
-    return prepared, transient_failed
+            reason = (
+                f"{type(last_exc).__name__}: {last_exc}"
+                if isinstance(last_exc, ValueError) and str(last_exc)
+                else type(last_exc).__name__
+            )
+            _logger().warning("B 站通知图片下载失败（%s）：%s", reason, source_for_log)
+            if allow_url_fallback and (fallback_url := _fallback_cdn_url(source)):
+                fallback_urls.append(fallback_url)
+    return prepared, fallback_urls
 
 
 async def send(
